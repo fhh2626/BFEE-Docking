@@ -88,9 +88,10 @@ class DockingTab(QWidget):
         
         row2_layout.addWidget(QLabel("Engine:"))
         self._engine_combo = QComboBox()
-        self._engine_combo.addItems(["smina", "vina-new", "qvina2", "qvinaw", "vina-classic", "DSDP", "gnina"])
-        self._engine_combo.setMaximumWidth(120)
-        self._engine_combo.currentTextChanged.connect(self._on_engine_changed)
+        for engine in docking.DOCKING_ENGINES:
+            label = "BFEE-Docking-Backend" if engine == docking.DEFAULT_ENGINE else engine
+            self._engine_combo.addItem(label, engine)
+        self._engine_combo.currentIndexChanged.connect(self._on_engine_changed)
         row2_layout.addWidget(self._engine_combo)
         
         row2_layout.addWidget(QLabel("Scoring Function:"))
@@ -152,12 +153,12 @@ class DockingTab(QWidget):
         main_layout.addStretch()
         
         # Initialize the enabled/disabled state based on default engine
-        self._on_engine_changed(self._engine_combo.currentText())
+        self._on_engine_changed()
 
-    def _on_engine_changed(self, engine_name):
+    def _on_engine_changed(self):
         """Handle engine selection changes."""
-        if engine_name in ["vina-new", "smina", "gnina"]:
-            # vina-new, smina, and gnina support custom scoring functions
+        engine_name = self._engine_combo.currentData()
+        if engine_name in docking.SCORING_ENGINES:
             self._scoring_combo.setEnabled(True)
         else:
             # For other engines (qvina, vina-classic, DSDP), force 'vina' and disable selection
@@ -172,11 +173,7 @@ class DockingTab(QWidget):
         else:
             self._energy_range_input.setEnabled(True)
         
-        # Only smina and gnina support flexible residues
-        if engine_name in ["smina", "gnina"]:
-            self._flexible_residues_input.setEnabled(True)
-        else:
-            self._flexible_residues_input.setEnabled(False)
+        self._flexible_residues_input.setEnabled(engine_name in docking.FLEXIBLE_ENGINES)
             
         # Only enable "Load Results (No Run)" button when engine is DSDP or gnina
         if engine_name in ["DSDP", "gnina"]:
@@ -257,11 +254,10 @@ class DockingTab(QWidget):
                 return
             
             scoring = self._scoring_combo.currentText()
-            engine = self._engine_combo.currentText()
-            
-            # Get flexible residues (used for smina and gnina)
+            engine = self._engine_combo.currentData()
+
             flexible_residues = ""
-            if engine in ["smina", "gnina"]:
+            if engine in docking.FLEXIBLE_ENGINES:
                 flexible_residues = self._flexible_residues_input.text().strip()
                 if flexible_residues and self._flexible_residues_need_review:
                     answer = QMessageBox.question(
@@ -309,7 +305,7 @@ class DockingTab(QWidget):
             print(f"  Scoring: {scoring}")
             print(f"  Energy range: {energy_range}")
             print(f"  Engine: {engine}")
-            if engine in ["smina", "gnina"] and flexible_residues:
+            if flexible_residues:
                 print(f"  Flexible residues: {flexible_residues}")
             if engine == "gnina":
                 print(f"  CNN mode: {cnn_scoring}")
@@ -376,7 +372,7 @@ class DockingTab(QWidget):
     def _on_local_worker_stopped(self):
         self.main_window._docking_worker = None
         self._start_docking_btn.setEnabled(True)
-        self._load_results_btn.setEnabled(self._engine_combo.currentText() in ("DSDP", "gnina"))
+        self._load_results_btn.setEnabled(self._engine_combo.currentData() in ("DSDP", "gnina"))
 
     def _on_docking_finished(self, results, result_dir=None):
         """Handle docking completion or a successful server import."""
@@ -396,7 +392,10 @@ class DockingTab(QWidget):
             failure_lines = []
             for result in failed_docks[:3]:
                 ligand_name = pathlib.Path(result.get('ligand', 'ligand')).name
-                diagnostic = result.get('stderr') or result.get('error') or ''
+                error, stderr = result.get('error'), result.get('stderr')
+                # A worker exit of zero can still fail frontend pose validation or publication.
+                diagnostic = (error or stderr) if result.get('return_code') == 0 else (stderr or error)
+                diagnostic = diagnostic or ''
                 diagnostic_lines = [
                     line.strip() for line in str(diagnostic).splitlines()
                     if line.strip()

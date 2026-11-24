@@ -15,7 +15,7 @@ Main features:
 - pH-dependent protonation-state handling
 - Binding-site definition by blind docking, pocket prediction, co-crystallized ligand, or manual input
 - Rigid docking and flexible redocking
-- Support for DSDP, smina, AutoDock Vina, QVina2, QVinaW and GNINA
+- Support for BFEE-Docking-Backend (PyDock Torch), DSDP, smina, AutoDock Vina, QVina2, QVinaW and GNINA
 - PyMOL-based visualization of intermediate results
 - Preparation of MD-ready files for OpenMM simulations
 - Support for MM-GBSA calculations
@@ -60,6 +60,22 @@ BFEE-Docking requires Python 3.11 or later.
 ```bash
 pip install bfee-docking
 ```
+
+### Local PyDock Torch backend
+
+On the `new-backend` development branch, **BFEE-Docking-Backend** is the default engine. Install the local backend checkout into the same Python environment as the GUI. If both projects are in sibling directories, run this from the BFEE-Docking directory:
+
+```bash
+python -m pip install -e ../BFEE-Docking-Backend
+```
+
+The GUI runs the backend on CPU with Vina or Vinardo scoring. Leave **Flexible Residues** blank for rigid docking, or enter residues such as `A:45,A:82`. The other engines remain available in the dropdown. The experimental backend is installed separately from the GUI package.
+
+The GUI launches a BFEE-Docking worker subprocess that uses PyDock's Python API for one search per ligand. Each run saves a copy of its receptor and publishes each ligand's poses and log in a separate folder under `result/pydock-run-*/`. Unlike the backend CLI's smina-style `--out_flex`, the worker writes matching ligand and flexible poses while preserving original atom names, chain IDs, and residue insertion codes.
+
+**Export to MD Prepper** reads the selected PyDock flexible pose through `read_flexible_pose` and uses those exact identities to update receptor coordinates without guessing atom names. Existing smina exports still use the legacy matching method. PyDock's docking log retains the smina affinity and RMSD table, while the Results page reads the higher-precision scores from the ligand pose file.
+
+After **Process Protein** succeeds, MD Prepper records the receptor, flexible pose, and prepared protein. If any of these files change, rerun **Process Protein** before **Generate PSF**. Older or externally prepared proteins without a source record remain usable. Verify that they match the exported pose before building the system.
 
 ### Ligand preparation for MD
 

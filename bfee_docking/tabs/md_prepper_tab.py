@@ -1,3 +1,4 @@
+import hashlib
 import pathlib
 import traceback
 import shutil
@@ -6,7 +7,32 @@ from PySide6.QtWidgets import (
     QGroupBox, QDoubleSpinBox, QComboBox, QFileDialog, QInputDialog
 )
 
-from .. import md_prepper
+from .. import flexible_pose, md_prepper
+
+
+_PROTEIN_SOURCES = 'protein_final.sources'
+
+
+def _file_sha256(path):
+    with path.open('rb') as source:
+        return hashlib.file_digest(source, 'sha256').hexdigest()
+
+
+def _protein_source_fingerprint(export_dir):
+    receptor = _file_sha256(export_dir / 'rigid_protein.pdb')
+    try:
+        flex = _file_sha256(export_dir / 'flexible_residues.pdb')
+    except FileNotFoundError:
+        flex = '-'
+    return f'{receptor}\n{flex}\n'
+
+
+def _export_ready(window, export_dir):
+    if (export_dir / flexible_pose.MD_EXPORT_INCOMPLETE).exists():
+        window._show_warning("Incomplete pose export", "Export the selected pose to MD Prepper again before continuing.")
+        return False
+    return True
+
 
 class MDPrepperTab(QWidget):
     def __init__(self, main_window):
@@ -230,6 +256,8 @@ class MDPrepperTab(QWidget):
             
         # Check source files existence in md_prepper subdirectory
         md_prepper_dir = output_dir / "md_prepper"
+        if not _export_ready(self.main_window, md_prepper_dir):
+            return
         rigid_protein_path = md_prepper_dir / "rigid_protein.pdb"
         ligand_pdb_path = md_prepper_dir / "ligand.pdb"
         
@@ -237,21 +265,10 @@ class MDPrepperTab(QWidget):
             self.main_window._show_warning("Error", f"Rigid protein file not found:\n{rigid_protein_path}\n\nPlease run 'Output MD Prepper Files' in Results tab first.")
             return
         
-        # Determine flexible residues path if applicable
-        flex_res_pdb_path = ""
-        docking_type = "rigid"
-        if self.main_window._docking_instance:
-            last_type = self.main_window._docking_instance.get_last_docking_type()
-            if last_type:
-                docking_type = last_type
-            
-        if docking_type == "flexible":
-            flex_res_path = md_prepper_dir / "flexible_residues.pdb"
-            if flex_res_path.exists():
-                flex_res_pdb_path = str(flex_res_path)
-                print(f"Using flexible residues from: {flex_res_path}")
-            else:
-                print(f"Warning: Flexible docking indicated but file not found: {flex_res_path}")
+        # Use the persisted export even after the GUI has started a different run.
+        # A rigid export removes any previous flexible_residues.pdb.
+        flex_res_path = md_prepper_dir / "flexible_residues.pdb"
+        flex_res_pdb_path = str(flex_res_path) if flex_res_path.is_file() else ""
         
         try:
             # Create MDPrepper instance
@@ -265,9 +282,14 @@ class MDPrepperTab(QWidget):
                 vmd_path=self.main_window._vmd_path
             )
             
-            # Run processing
+            fingerprint = _protein_source_fingerprint(md_prepper_dir)
+            sources = md_prepper_dir / 'fixed_files' / _PROTEIN_SOURCES
+            sources.parent.mkdir(parents=True, exist_ok=True)
+            # A failed prep must not validate a leftover or partially written protein.
+            sources.write_text('incomplete\n', encoding='ascii')
             final_pdb = prepper.process_protein()
-            
+            sources.write_text(fingerprint + _file_sha256(pathlib.Path(final_pdb)) + '\n', encoding='ascii')
+
             self.main_window._show_info("Success", f"Protein processed successfully!\nOutput: {final_pdb}")
             
         except Exception as e:
@@ -285,6 +307,8 @@ class MDPrepperTab(QWidget):
         
         # This step uses RDKit and AutoCGENFF, not VMD.
         md_prepper_dir = output_dir / "md_prepper"
+        if not _export_ready(self.main_window, md_prepper_dir):
+            return
         ligand_pdb_path = md_prepper_dir / "ligand.pdb"
         ligand_smi_path = md_prepper_dir / "ligand.smi"
         
@@ -352,6 +376,8 @@ class MDPrepperTab(QWidget):
         
         # 1. Define paths
         md_prepper_dir = output_dir / "md_prepper"
+        if not _export_ready(self.main_window, md_prepper_dir):
+            return
         fixed_files_dir = md_prepper_dir / "fixed_files"
         temp_files_dir = md_prepper_dir / "temp_files"
         md_files_dir = md_prepper_dir / "md_files"
@@ -372,6 +398,28 @@ class MDPrepperTab(QWidget):
         if not ligand_pdb_path.exists():
              self.main_window._show_warning("Error", f"Ligand PDB not found at:\n{ligand_pdb_path}\nPlease run 'Process Ligand' first.")
              return
+
+        sources = fixed_files_dir / _PROTEIN_SOURCES
+        try:
+            saved_fingerprint = sources.read_text(encoding='ascii')
+        except FileNotFoundError:
+            # Previously prepared or externally supplied proteins have no source record.
+            pass
+        except (OSError, UnicodeError) as exc:
+            self.main_window._show_warning('Error', f'Cannot read the protein source record: {exc}\nRun Process Protein again.')
+            return
+        else:
+            try:
+                current_fingerprint = _protein_source_fingerprint(md_prepper_dir) + _file_sha256(protein_pdb_path) + '\n'
+                sources_match = saved_fingerprint == current_fingerprint
+            except OSError:
+                sources_match = False
+            if not sources_match:
+                self.main_window._show_warning(
+                    'Error', 'The exported receptor, flexible pose, or prepared protein has changed, or protein processing did not finish. '
+                    'Run Process Protein again before building the system.',
+                )
+                return
 
         # The export and prepared pose can share a directory across many runs.
         exported_pose = md_prepper_dir / "ligand.pdb"

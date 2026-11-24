@@ -18,7 +18,7 @@ import rdkit.Chem.AllChem
 import rdkit.Chem.rdFMCS
 import scipy.optimize
 
-from . import third_party_tools
+from . import flexible_pose, third_party_tools
 
 # Add third_party directory to Python path for bundled packages (e.g., pocketeer)
 third_party_tools.add_third_party_to_path()
@@ -649,7 +649,8 @@ class MDPrepper:
         """
         Fix the PDB by merging rigid protein with corrected flexible residues.
         
-        This method:
+        Marked PyDock exports supply authoritative atom identities and only update
+        coordinates. For legacy flex files, this method:
         1. Parses flexible residue atoms from flex_res_pdb_path
         2. Matches them to receptor to get correct atom names
         3. Replaces corresponding residues in rigid protein with corrected atoms
@@ -669,7 +670,16 @@ class MDPrepper:
         else:
             output_path = pathlib.Path(output_path).resolve()
         
-        # Parse flexible residue atoms
+        receptor_path = pathlib.Path(self._receptor_pdb_path)
+        if (receptor_path.parent / flexible_pose.MD_EXPORT_INCOMPLETE).exists():
+            raise ValueError("The pose export is incomplete. Export the selected pose again before processing it.")
+        flex_path = pathlib.Path(self._flex_res_pdb_path)
+        if flex_path.is_file():
+            with flex_path.open(encoding='utf-8') as pose:
+                if pose.readline().rstrip('\r\n') == flexible_pose.PYDOCK_IDENTITY_REMARK:
+                    return flexible_pose.merge_pydock_pose(self._receptor_pdb_path, pose, output_path)
+
+        # Parse legacy flexible residue atoms
         flex_atoms_dict = self._parse_flex_residue_atoms()
         
         # If no flexible residues, just copy the receptor
