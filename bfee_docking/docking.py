@@ -5,6 +5,7 @@
 import collections.abc
 import csv
 import importlib.util
+import logging
 import math
 import os
 import pathlib
@@ -12,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 
 # Third-party imports
 import MDAnalysis
@@ -28,6 +30,25 @@ DEFAULT_ENGINE = "pydock"
 DOCKING_ENGINES = (DEFAULT_ENGINE, "smina", "vina-new", "qvina2", "qvinaw", "vina-classic", "DSDP", "gnina")
 SCORING_ENGINES = frozenset((DEFAULT_ENGINE, "smina", "vina-new", "gnina"))
 FLEXIBLE_ENGINES = frozenset((DEFAULT_ENGINE, "smina", "gnina"))
+
+
+def _launch_pymol(command, preview):
+    """Start the external viewer without waiting on the Results tab's UI thread."""
+    try:
+        viewer = subprocess.Popen(command, stdin=subprocess.DEVNULL)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError("PyMOL executable not found. Please ensure PyMOL is installed and in your PATH.") from exc
+
+    def report_exit():
+        try:
+            status = viewer.wait()
+            if status:
+                code = f"0x{status & 0xffffffff:08X}" if os.name == "nt" else str(status)
+                logging.getLogger(__name__).warning("PyMOL exited with status %s. See the viewer's console output.", code)
+        finally:
+            shutil.rmtree(preview, ignore_errors=True)
+
+    threading.Thread(target=report_exit, name="pymol-viewer", daemon=True).start()
 
 
 class Docking:
@@ -1688,9 +1709,6 @@ class Docking:
                     f"Valid range: [0, {num_poses - 1}] ({num_poses} poses available)"
                 )
         
-        # Get ligand name for PyMOL object naming
-        ligand_name = output_pdbqt.stem
-        
         # Determine which protein to load and build PyMOL command
         # Check if flexible residue file has valid content (non-empty with ATOM/HETATM lines)
         use_flexible_mode = pydock_flex
@@ -1712,80 +1730,38 @@ class Docking:
                 print(f"Warning: Could not read flexible residue file: {e}. "
                       f"Falling back to rigid docking visualization.")
         
-        if use_flexible_mode:
+        # The viewer reads asynchronously. Snapshot inputs per window so another run
+        # can replace the originals without changing an already requested preview.
+        preview = pathlib.Path(tempfile.mkdtemp(prefix='bfee-pymol-'))
+        try:
+            ligand = preview / 'bfee_ligand.pdbqt'
+            receptor = preview / 'bfee_receptor.pdbqt'
+            sides = preview / 'flex_residues.pdb'
+            shutil.copyfile(output_pdbqt, ligand)
             if pydock_flex:
                 if flex_res_output is None or not pathlib.Path(flex_res_output).is_file():
                     raise FileNotFoundError(f"PyDock flexible pose file not found: {flex_res_output}")
                 pose_text = flexible_pose.export_pydock_pose(
                     self._docking_executable, flex_res_output, pose_index, receptor_path,
                 )
-                preview = output_pdbqt.parent
-                protein_to_load = preview / f"protein_no_flex_pose_atoms_{receptor_path.stem}_{pose_index}.pdbqt"
-                flex_res_extracted = preview / f"flex_residues_ligand{ligand_index}_pose{pose_index}.pdb"
-                flexible_pose.write_pydock_preview(receptor_path, pose_text, protein_to_load, flex_res_extracted)
+                flexible_pose.write_pydock_preview(receptor_path, pose_text, receptor, sides)
+            elif use_flexible_mode:
+                generated = self._create_protein_without_flex_residues(preview)
+                receptor = receptor.with_suffix(generated.suffix)
+                shutil.copyfile(generated, receptor)
+                self._extract_flex_residues_pose(flex_res_output, ligand_index, pose_index, preview).rename(sides)
             else:
-                flex_res_extracted = self._extract_flex_residues_pose(
-                    pathlib.Path(flex_res_output), ligand_index, pose_index, self._output_dir,
-                )
-                protein_to_load = self._create_protein_without_flex_residues(self._output_dir)
-            flex_res_name = "flex_residues"
-            
-            # Construct PyMOL command for flexible docking
-            # Note: The extracted file contains only the specified pose, so we load it directly
-            # without needing to select a specific state
-            # Use 'frame' to switch to specific state and 'set all_states, off' to hide other states
-            pymol_cmd = [
-                "pymol",
-                "-d",
-                (
-                    f"set orthoscopic, on; "
-                    f"load {protein_to_load}, protein; "
-                    f"load {output_pdbqt}, {ligand_name}; "
-                    f"load {flex_res_extracted}, {flex_res_name}; "
-                    f"set all_states, off; "
-                    f"frame {pymol_state}; "
-                    f"hide everything, {ligand_name}; "
-                    f"show sticks, {ligand_name}; "
-                    f"show sticks, {flex_res_name}; "
-                    f"zoom"
-                )
-            ]
-            
-            print(f"Opening PyMOL GUI for FLEXIBLE docking result")
-            print(f"Ligand {ligand_index} (SMILES: {self._ligand_smiles[ligand_index]})")
-            print(f"Binding mode: {pose_index} (PyMOL state {pymol_state})")
-            print(f"Protein (flex residues removed): {protein_to_load}")
-            print(f"Ligand output: {output_pdbqt}")
-            print(f"Flexible residues (extracted): {flex_res_extracted}")
-        else:
-            # Rigid docking: use original protein
-            # Use 'frame' to switch to specific state and 'set all_states, off' to hide other states
-            pymol_cmd = [
-                "pymol",
-                "-d",
-                (
-                    f"set orthoscopic, on; "
-                    f"load {receptor_path}, protein; "
-                    f"load {output_pdbqt}, {ligand_name}; "
-                    f"set all_states, off; "
-                    f"frame {pymol_state}; "
-                    f"hide everything, {ligand_name}; "
-                    f"show sticks, {ligand_name}; "
-                    f"zoom"
-                )
-            ]
-            
-            print(f"Opening PyMOL GUI for RIGID docking result")
-            print(f"Ligand {ligand_index} (SMILES: {self._ligand_smiles[ligand_index]})")
-            print(f"Binding mode: {pose_index} (PyMOL state {pymol_state})")
-            print(f"Protein: {receptor_path}")
-            print(f"Ligand output: {output_pdbqt}")
-        
-        # Run PyMOL in GUI mode
-        try:
-            subprocess.run(pymol_cmd, check=True)
-            
-        except FileNotFoundError:
-            raise FileNotFoundError(
-                "PyMOL executable not found. Please ensure PyMOL is installed and in your PATH."
-            )
+                shutil.copyfile(receptor_path, receptor)
+
+            # PyMOL loads positional files by basename. Paths are data, never PML.
+            command = ['pymol', str(receptor), str(ligand)]
+            display = ('set orthoscopic, on; set all_states, off; '
+                       f'frame {pymol_state}; hide everything, bfee_ligand; show sticks, bfee_ligand; ')
+            if use_flexible_mode:
+                command.append(str(sides))
+                display += 'show sticks, flex_residues; '
+            print(f"Opening {output_pdbqt.name} in PyMOL, state {pymol_state}")
+            _launch_pymol([*command, '-d', display + 'zoom'], preview)
+        except BaseException:
+            shutil.rmtree(preview, ignore_errors=True)
+            raise

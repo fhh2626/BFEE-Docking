@@ -1,6 +1,7 @@
 import importlib.util
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -10,7 +11,7 @@ from unittest.mock import Mock, patch
 
 from PySide6.QtWidgets import QApplication
 
-from bfee_docking.docking import DEFAULT_ENGINE, Docking
+from bfee_docking.docking import DEFAULT_ENGINE, Docking, _launch_pymol
 from bfee_docking.tabs.docking_tab import DockingTab
 
 
@@ -68,6 +69,53 @@ class PyDockBackendTests(unittest.TestCase):
             with patch('bfee_docking.docking.third_party_tools.get_docking_executable', return_value='smina') as executable:
                 self.docking(engine='smina')
             executable.assert_called_once_with('smina')
+
+    def test_pymol_exit_is_logged_outside_the_launch_call(self):
+        command = ['pymol', '-d', 'zoom']
+        with patch('bfee_docking.docking.subprocess.Popen') as spawn, patch('bfee_docking.docking.threading.Thread') as thread:
+            viewer = spawn.return_value
+            viewer.wait.return_value = 3221225477
+            preview = self.root / 'viewer'
+            preview.mkdir()
+            _launch_pymol(command, preview)
+            spawn.assert_called_once_with(command, stdin=subprocess.DEVNULL)
+            self.assertTrue(preview.is_dir())
+            viewer.wait.assert_not_called()
+            thread.return_value.start.assert_called_once_with()
+            with self.assertLogs('bfee_docking.docking', level='WARNING') as log:
+                thread.call_args.kwargs['target']()
+            self.assertIn('0xC0000005' if os.name == 'nt' else '3221225477', log.output[0])
+            self.assertFalse(preview.exists())
+        with patch('bfee_docking.docking.subprocess.Popen', side_effect=FileNotFoundError):
+            with self.assertRaisesRegex(FileNotFoundError, 'PyMOL executable not found'):
+                _launch_pymol(command, preview)
+
+    def test_simultaneous_previews_snapshot_inputs_and_report_missing_receptor(self):
+        poses = self.root / 'name with spaces, and; punctuation.pdbqt'
+        poses.write_text(pose_model(1, -1, self.atom), encoding='ascii')
+        docking = Docking.__new__(Docking)
+        docking._docking_results = [dict(output=poses)]
+        docking._protein_pdbqt = self.receptor
+        docking._affinity_results = [[-1]]
+        with patch('bfee_docking.docking._launch_pymol') as launch:
+            for coordinate in (1, 2):
+                self.receptor.write_text(pdbqt_atom(1, 'CA', (coordinate, 0, 0)), encoding='ascii')
+                docking.open_results(0, 0)
+                argv, preview = launch.call_args.args
+                self.addCleanup(shutil.rmtree, preview)
+                self.assertEqual(argv[1:3], [str(preview / 'bfee_receptor.pdbqt'), str(preview / 'bfee_ligand.pdbqt')])
+                self.assertNotIn(poses.stem, argv[-1])
+                self.assertEqual(Path(argv[2]).read_bytes(), poses.read_bytes())
+            first, second = [call.args[1] for call in launch.call_args_list]
+            self.assertNotEqual(first, second)
+            self.assertNotEqual((first / 'bfee_receptor.pdbqt').read_bytes(), (second / 'bfee_receptor.pdbqt').read_bytes())
+            self.receptor.unlink()
+            failed = self.root / 'failed-preview'
+            failed.mkdir()
+            with patch('bfee_docking.docking.tempfile.mkdtemp', return_value=str(failed)), self.assertRaises(FileNotFoundError):
+                docking.open_results(0, 0)
+            self.assertFalse(failed.exists())
+            self.assertEqual(launch.call_count, 2)
 
     def test_matches_pose_scores_by_model_not_stdout(self):
         def fake_backend(cmd, **kwargs):
@@ -267,22 +315,16 @@ class PyDockBackendTests(unittest.TestCase):
         self.assertEqual(len(flexible.get_redocking_range(0, 0)[0]), 3)
         exported = flexible.output_MD_prepper_files(0, 0, self.root / 'md_prepper')
         self.assertIn('CG1', exported['flexible_residue'].read_text(encoding='ascii'))
-        real_run = subprocess.run
-
-        def dispatch(cmd, **kwargs):
-            if cmd[0] != 'pymol':
-                return real_run(cmd, **kwargs)
-            return subprocess.CompletedProcess(cmd, 0)
-
-        with patch('bfee_docking.docking.subprocess.run', side_effect=dispatch) as commands:
+        with patch('bfee_docking.docking._launch_pymol') as commands:
             flexible.open_results(0, 0)
-            self.assertIn('flex_residues_ligand0_pose0.pdb', commands.call_args.args[0][-1])
-        preview = result['output'].parent
-        render = preview / 'protein_no_flex_pose_atoms_receptor_0.pdbqt'
+            command, preview = commands.call_args.args
+            self.addCleanup(shutil.rmtree, preview)
+            self.assertIn(str(preview / 'flex_residues.pdb'), command)
+        render = preview / 'bfee_receptor.pdbqt'
         remaining = render.read_text(encoding='ascii')
         self.assertIn('ALA A  83', remaining)
         self.assertNotIn('CG1', remaining)
         self.assertIn(' CA ', remaining)
-        displayed_sidechains = (preview / 'flex_residues_ligand0_pose0.pdb').read_text(encoding='ascii')
+        displayed_sidechains = (preview / 'flex_residues.pdb').read_text(encoding='ascii')
         self.assertIn('CG1', displayed_sidechains)
         self.assertNotIn(' CA ', displayed_sidechains)

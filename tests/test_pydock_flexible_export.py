@@ -3,6 +3,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import sys
 import unittest
 from tempfile import TemporaryDirectory
@@ -154,16 +155,11 @@ class PyDockFlexibleExportTests(unittest.TestCase):
         flex.write_text(''.join(f'MODEL {number}\nROOT\n{_atom(1, "CG1", (x, 0, 0))}ENDROOT\nTORSDOF 0\nENDMDL\n'
                                 for number, x in ((10, 1), (12, 7))), encoding='ascii')
         docking = self._fake_results(flex)
-        import subprocess
-        real_run = subprocess.run
-        pymol = Mock()
-
-        def dispatch(cmd, **kwargs):
-            return pymol(cmd, **kwargs) if cmd[0] == 'pymol' else real_run(cmd, **kwargs)
-
-        with patch('bfee_docking.docking.subprocess.run', side_effect=dispatch):
+        with patch('bfee_docking.docking._launch_pymol') as pymol:
             docking.open_results(0, 1)
-            preview = (self.root / 'flex_residues_ligand0_pose1.pdb').read_text(encoding='ascii')
+            folder = pymol.call_args.args[1]
+            self.addCleanup(shutil.rmtree, folder)
+            preview = (folder / 'flex_residues.pdb').read_text(encoding='ascii')
             self.assertEqual(float(preview[30:38]), 7.0)
             pymol.assert_called_once()
             self.receptor.write_text(original + _atom(2, 'CG1', (0, 0, 0), alt='B'), encoding='ascii')
