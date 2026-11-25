@@ -4,12 +4,16 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from PySide6.QtCore import QCoreApplication, QEvent, QProcess, QTimer, Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
+from shiboken6 import isValid
 
 from bfee_docking import docking as docking_module
 from bfee_docking.docking import DEFAULT_ENGINE, Docking
@@ -186,6 +190,8 @@ class PyDockBackendTests(unittest.TestCase):
                 tab._global_optimizer_combo.setCurrentText(name)
                 self.assertGreaterEqual(tab._local_optimizer_combo.findData('None'), 0)
                 self.assertGreaterEqual(tab._local_optimizer_combo.findText('None (plugin)'), 0)
+            # This test registers its plugin only in-process; the probe normally runs in another interpreter.
+            tab._gradient_cache['-plugin'] = scorers.scoring_supports_gradients('-plugin')
             tab._scoring_combo.setCurrentText('-plugin')
             tab._exhaustiveness_input.setText('1')
             tab._search_steps_input.setValue(1)
@@ -206,6 +212,181 @@ class PyDockBackendTests(unittest.TestCase):
                     local_opt.reset_mock()
         global_opt.assert_called_once_with()
         self.assertEqual(scorer.call_count, 2)
+
+    def wait_for_probes(self, tab):
+        deadline = time.monotonic() + 35
+        while tab._gradient_probes and time.monotonic() < deadline:
+            QTest.qWait(20)
+        self.assertFalse(tab._gradient_probes)
+
+    def make_probe_tab(self, *scorers):
+        get_options = docking_module.scoring_options
+        with patch.object(docking_module, 'scoring_options', side_effect=lambda engine: (
+                ('vina', *scorers) if engine == DEFAULT_ENGINE else get_options(engine))):
+            tab = DockingTab(SimpleNamespace(_docking_worker=None))
+        self.addCleanup(self.destroy_probe_tab, tab)
+        return tab
+
+    @staticmethod
+    def destroy_probe_tab(tab):
+        if isValid(tab):
+            tab.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
+    def test_live_probe_cancellation_and_worker_gate(self):
+        tab = self.make_probe_tab('slow', 'fast')
+        module = 'bfee_docking.tabs.docking_tab'
+        with patch(f'{module}._GRADIENT_PROBE_SCRIPT', 'import time; time.sleep(60)'):
+            tab._scoring_combo.setCurrentText('slow')
+            old, = tab._gradient_probes
+            self.assertTrue(old.waitForStarted(5000))
+        # Switch away and back without waiting for the original process's finished signal.
+        with patch(f'{module}._GRADIENT_PROBE_SCRIPT', 'print("true")'):
+            tab._scoring_combo.setCurrentText('fast')
+            tab._scoring_combo.setCurrentText('slow')
+            tab.main_window._docking_worker = Mock()
+            tab._on_local_worker_stopped()
+            self.assertFalse(tab._start_docking_btn.isEnabled())
+            tab.main_window._output_directory = None
+            tab.main_window._show_warning = Mock()
+            tab.start_docking()
+            tab.main_window._show_warning.assert_not_called()
+            tab.main_window._docking_worker = Mock()
+            self.wait_for_probes(tab)
+        self.assertTrue(tab._gradient_cache['slow'])
+        self.assertNotIn('fast', tab._gradient_cache)
+        self.assertTrue(tab._local_optimizer_combo.isEnabled())
+        self.assertFalse(tab._start_docking_btn.isEnabled())
+        tab._on_local_worker_stopped()
+        self.assertTrue(tab._start_docking_btn.isEnabled())
+
+    def test_live_probe_timeout_and_failed_start_allow_retry(self):
+        tab = self.make_probe_tab('probe')
+        module = 'bfee_docking.tabs.docking_tab'
+        with patch(f'{module}.sys.executable', str(self.root / 'missing-python.exe')):
+            tab._scoring_combo.setCurrentText('probe')
+            self.wait_for_probes(tab)
+        self.assertIn('Cannot check gradients for probe:', tab._gradient_note.text())
+        self.assertFalse(tab._start_docking_btn.isEnabled())
+        tab._scoring_combo.setCurrentText('vina')
+        with patch(f'{module}._GRADIENT_PROBE_TIMEOUT_MS', 100), \
+                patch(f'{module}._GRADIENT_PROBE_SCRIPT', 'import time; time.sleep(60)'):
+            tab._scoring_combo.setCurrentText('probe')
+            self.wait_for_probes(tab)
+        self.assertIn('timed out', tab._gradient_note.text())
+        self.assertFalse(tab._start_docking_btn.isEnabled())
+        tab._scoring_combo.setCurrentText('vina')
+        with patch(f'{module}._GRADIENT_PROBE_SCRIPT', 'print("false")'):
+            tab._scoring_combo.setCurrentText('probe')
+            self.wait_for_probes(tab)
+        self.assertTrue(tab._start_docking_btn.isEnabled())
+        self.assertIsNone(tab._local_optimizer_combo.currentData())
+
+    def test_exit_status_without_completed_response_never_enables_start(self):
+        tab = self.make_probe_tab('premature')
+        module = 'bfee_docking.tabs.docking_tab'
+        for code in (0, 10, 11):
+            with self.subTest(code=code), patch(f'{module}._GRADIENT_PROBE_SCRIPT', f'import os; os._exit({code})'):
+                tab._scoring_combo.setCurrentText('premature')
+                self.wait_for_probes(tab)
+                self.assertNotIn('premature', tab._gradient_cache)
+                self.assertFalse(tab._start_docking_btn.isEnabled())
+                tab._scoring_combo.setCurrentText('vina')
+
+    def test_live_probe_is_reaped_on_tab_destruction_and_app_quit(self):
+        for app_quit in (False, True):
+            with self.subTest(app_quit=app_quit), patch.object(sys, 'excepthook') as excepthook:
+                tab = self.make_probe_tab('slow')
+                with patch('bfee_docking.tabs.docking_tab._GRADIENT_PROBE_SCRIPT', 'import time; time.sleep(60)'):
+                    tab._scoring_combo.setCurrentText('slow')
+                    process, = tab._gradient_probes
+                    self.assertTrue(process.waitForStarted(5000))
+                if app_quit:
+                    states = []
+                    def record_state():
+                        states.append(process.state())
+                    self.app.aboutToQuit.connect(record_state)
+                    try:
+                        QTimer.singleShot(0, self.app.quit)
+                        self.app.exec()
+                    finally:
+                        self.app.aboutToQuit.disconnect(record_state)
+                    self.assertEqual(states, [QProcess.NotRunning])
+                else:
+                    self.destroy_probe_tab(tab)
+                    self.assertFalse(isValid(process))
+                self.assertFalse(tab._gradient_probes)
+                excepthook.assert_not_called()
+
+    @unittest.skipUnless(importlib.util.find_spec('pydock') and importlib.util.find_spec('torch'),
+                         'PyDock Torch is not installed')
+    def test_gradient_free_scorer_uses_real_capability_api_and_runs_without_refinement(self):
+        site = self.root / 'plugins'
+        meta = site / 'probe_demo-1.0.dist-info'
+        meta.mkdir(parents=True)
+        (meta / 'METADATA').write_text('Metadata-Version: 2.1\nName: probe-demo\nVersion: 1.0\n')
+        (meta / 'entry_points.txt').write_text(
+            '[pydock.scorers]\ngradless = probe_demo:factory\nbroken = broken_probe:factory\n')
+        (site / 'broken_probe.py').write_text(
+            'import atexit, sys\natexit.register(lambda: print("cleanup noise", file=sys.stderr))\n'
+            'raise RuntimeError("<b>capacité 检查</b>" + "X" * 1000)\n', encoding='utf-8')
+        (site / 'probe_demo.py').write_text(
+            'import atexit\n'
+            'print("plugin stdout", end="")\n'
+            'atexit.register(print, "grad=1")\n'
+            'from pydock.scoring import ScoringModel\n'
+            'class Score(ScoringModel):\n'
+            '    supports_gradients = False\n'
+            '    def forward(self, batch): return batch.coords.detach().square().sum((-1, -2))\n'
+            'def factory(system): return Score()\nfactory.supports_gradients = False\n')
+        window = SimpleNamespace(_output_directory=self.output, _protein_parser=Mock(), _docking_worker=None,
+                                 _ligand_pdbqt_files=[self.ligand], _ligand_smiles_list=['C'], _results_tab=Mock())
+        window._protein_parser.get_generated_pdbqt_path.return_value = self.receptor
+        window._protein_parser.get_generated_docking_range.return_value = [[3, 0, 0], [6, 6, 6]]
+        docking_module._backend_plugins.cache_clear()
+        self.addCleanup(docking_module._backend_plugins.cache_clear)
+        with patch.object(sys, 'path', [str(site), *sys.path]), patch.dict(os.environ, {
+                'PYTHONPATH': str(site), 'PYTHONIOENCODING': 'ascii'}):
+            tab = DockingTab(window)
+            self.addCleanup(self.destroy_probe_tab, tab)
+            tab._global_optimizer_combo.setCurrentText('Monte Carlo')
+            tab._scoring_combo.setCurrentText('gradless')
+            self.assertFalse(tab._start_docking_btn.isEnabled())
+            self.wait_for_probes(tab)
+            self.assertTrue(tab._start_docking_btn.isEnabled(), tab._gradient_note.text())
+            self.assertFalse(tab._local_optimizer_combo.isEnabled())
+            self.assertIsNone(tab._local_optimizer_combo.currentData())
+            self.assertEqual(tab._global_optimizer_combo.currentData(), 'pso')
+            tab._exhaustiveness_input.setText('2')
+            tab._search_steps_input.setValue(2)
+            with patch('bfee_docking.tabs.docking_tab.DockingWorker.start'):
+                tab.start_docking()
+            result, = window._docking_worker.docking_instance.run_docking()
+            self.assertTrue(result['success'], result)
+            self.assertIn('Scoring: gradless | Global optimizer: pso | Local optimizer: (none)', result['stdout'])
+            tab._engine_combo.setCurrentText('gnina')
+            self.assertFalse(tab._start_docking_btn.isEnabled())
+            self.assertFalse(tab._load_results_btn.isEnabled())
+            tab._on_local_worker_stopped()
+            self.assertTrue(tab._start_docking_btn.isEnabled())
+            self.assertTrue(tab._load_results_btn.isEnabled())
+            tab._engine_combo.setCurrentIndex(tab._engine_combo.findData(DEFAULT_ENGINE))
+            self.assertEqual(tab._scoring_combo.currentText(), 'gradless')
+            self.assertEqual(tab._global_optimizer_combo.currentData(), 'pso')
+            self.assertIsNone(tab._local_optimizer_combo.currentData())
+            width_before_failure = tab.minimumSizeHint().width()
+            tab._scoring_combo.setCurrentText('broken')
+            self.wait_for_probes(tab)
+            self.assertLessEqual(tab.minimumSizeHint().width(), width_before_failure)
+            self.assertNotIn('cleanup noise', tab._gradient_note.text())
+            self.assertFalse(tab._start_docking_btn.isEnabled())
+            self.assertIn('Cannot check gradients', tab._gradient_note.text())
+            self.assertIn('<b>capacité 检查</b>', tab._gradient_note.text())
+            self.assertEqual(tab._gradient_note.textFormat(), Qt.PlainText)
+            tab._scoring_combo.setCurrentText('vinardo')
+            self.assertTrue(tab._local_optimizer_combo.isEnabled())
+            self.assertEqual(tab._global_optimizer_combo.currentData(), 'monte_carlo')
+            self.assertEqual(tab._local_optimizer_combo.currentData(), 'bfgs')
 
     def test_duplicate_plugins_are_excluded_with_an_explanation(self):
         def metadata(*, group):

@@ -1,12 +1,40 @@
+import json
 import pathlib
+import sys
 import traceback
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-    QGroupBox, QDoubleSpinBox, QSpinBox, QComboBox, QProgressBar, QFileDialog, QMessageBox
+    QGroupBox, QDoubleSpinBox, QSpinBox, QComboBox, QProgressBar, QFileDialog, QMessageBox, QSizePolicy
 )
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QCoreApplication, QProcess, QProcessEnvironment, QSignalBlocker, QThread, QTimer, Qt, Signal
 
 from .. import docking
+
+_GRADIENT_PROBE_TIMEOUT_MS = 30000
+# Reserve the IPC pipe before importing plugin code. Ordinary plugin output,
+# including native stdout and shutdown messages, never enters the JSON response.
+_GRADIENT_PROBE_SCRIPT = '''\
+import json, os, sys
+with os.fdopen(os.dup(1), 'w', encoding='ascii') as reply:
+    with open(os.devnull, 'w') as discard:
+        os.dup2(discard.fileno(), 1)
+    try:
+        from pydock.scoring import scoring_supports_gradients
+        answer = scoring_supports_gradients(sys.argv[1])
+    except (Exception, SystemExit) as exc:
+        answer = f'{type(exc).__name__}: {exc}'[:240]
+    json.dump(answer, reply)
+'''
+
+
+def _stop_gradient_probes(probes):
+    # QProcess destruction can emit finished while its Python wrapper is already invalid.
+    for process in probes:
+        process.blockSignals(True)
+        process.close()  # Kill and reap before Qt destroys the object or stops its event loop.
+        process.deleteLater()
+    probes.clear()
+
 
 class DockingWorker(QThread):
     """Worker thread for running docking in background with progress updates."""
@@ -44,6 +72,12 @@ class DockingTab(QWidget):
         self._flexible_residues_need_review = False
         self._previous_engine = None
         self._engine_choices = {}
+        self._gradient_cache = dict.fromkeys(docking.PYDOCK_SCORERS, True)  # Backend's built-in Vina family.
+        self._gradient_probes = probes = {}
+        self.destroyed.connect(lambda: _stop_gradient_probes(probes))
+        QCoreApplication.instance().aboutToQuit.connect(self._on_app_quit)
+        self._saved_optimizers = None
+        self._scorer_ready = True
         self._setup_ui()
         
     def _setup_ui(self):
@@ -161,6 +195,11 @@ class DockingTab(QWidget):
         steps_layout.addStretch()
         backend_layout.addLayout(steps_layout)
         layout.addWidget(self._backend_options)
+        self._gradient_note = QLabel()
+        self._gradient_note.setTextFormat(Qt.PlainText)
+        self._gradient_note.setWordWrap(True)
+        self._gradient_note.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        layout.addWidget(self._gradient_note)
 
         # GNINA-specific options
         row3_layout = QHBoxLayout()
@@ -206,6 +245,7 @@ class DockingTab(QWidget):
         main_layout.addStretch()
         
         # Initialize the enabled/disabled state based on default engine
+        self._scoring_combo.currentTextChanged.connect(self._refresh_scorer)
         self._on_engine_changed()
 
     def _on_global_optimizer_changed(self):
@@ -220,6 +260,97 @@ class DockingTab(QWidget):
                 combo.removeItem(0)
             combo.setCurrentIndex(combo.findData('bfgs'))
 
+    def _on_app_quit(self):
+        _stop_gradient_probes(self._gradient_probes)
+
+    def _refresh_scorer(self):
+        name = self._scoring_combo.currentText()
+        backend = self._engine_combo.currentData() == docking.DEFAULT_ENGINE
+        probes = self._gradient_probes
+        for process, pending in list(probes.items()):
+            if pending is not None and (not backend or pending != name):
+                probes[process] = None  # Keep tracking it for teardown until it exits.
+                process.kill()
+        if not backend or name in self._gradient_cache:
+            self._apply_gradients(self._gradient_cache[name] if backend else True)
+            return
+        self._apply_gradients(None, f'Checking coordinate gradient support for {name}…')
+        if name in probes.values():
+            return
+        # Plugins may import Torch or native dependencies. Keep them off the UI thread
+        # and out of the GUI process, using the same Python environment as docking.
+        process = QProcess(self)
+        probes[process] = name
+        process.setStandardErrorFile(QProcess.nullDevice())
+        environment = QProcessEnvironment.systemEnvironment()
+        environment.insert('PYTHONIOENCODING', 'utf-8')
+        process.setProcessEnvironment(environment)
+        timer = QTimer(process)
+        timer.setSingleShot(True)
+        timed_out = False
+
+        def finish(supported, reason=''):
+            active = probes.pop(process, None) == name
+            timer.stop()
+            process.deleteLater()
+            if not active:
+                return
+            if supported is not None:
+                self._gradient_cache[name] = supported
+            note = f'Cannot check gradients for {name}: {reason}' if supported is None else ''
+            self._apply_gradients(supported, note)
+
+        def finished(code, status):
+            if timed_out:
+                finish(None, 'Capability check timed out.')
+                return
+            try:
+                answer = json.loads(bytes(process.readAllStandardOutput()))
+            except (ValueError, UnicodeError):
+                answer = None
+            if isinstance(answer, str):
+                finish(None, answer[:240])
+            elif status == QProcess.NormalExit and code == 0 and isinstance(answer, bool):
+                finish(answer)
+            else:
+                finish(None, f'No valid capability response (exit code {code}).')
+
+        def timeout():
+            nonlocal timed_out
+            timed_out = True
+            process.kill()
+
+        def started():
+            if timed_out or probes.get(process) is None:
+                process.kill()
+
+        process.started.connect(started)
+        process.finished.connect(finished)
+        process.errorOccurred.connect(lambda err: finish(None, process.errorString()) if err == QProcess.FailedToStart else None)
+        timer.timeout.connect(timeout)
+        timer.start(_GRADIENT_PROBE_TIMEOUT_MS)
+        process.start(sys.executable, ['-c', _GRADIENT_PROBE_SCRIPT, name])
+
+    def _apply_gradients(self, supported, note=''):
+        global_combo, local_combo = self._global_optimizer_combo, self._local_optimizer_combo
+        if supported is False:
+            if self._saved_optimizers is None:
+                self._saved_optimizers = (global_combo.currentData(), local_combo.currentData())
+            global_combo.setCurrentIndex(global_combo.findData('pso'))
+            self._on_global_optimizer_changed()  # Also reset BFGS when PSO was already selected.
+            note = 'This scoring function has no coordinate gradients. Using PSO without local optimization.'
+        elif supported is True and self._saved_optimizers is not None:
+            previous_global, previous_local = self._saved_optimizers
+            self._saved_optimizers = None
+            global_combo.setCurrentIndex(global_combo.findData(previous_global))
+            local_combo.setCurrentIndex(local_combo.findData(previous_local))
+        global_combo.setEnabled(supported is True)
+        local_combo.setEnabled(supported is True)
+        self._gradient_note.setText(note)
+        self._gradient_note.setVisible(bool(note))
+        self._scorer_ready = supported is not None
+        self._start_docking_btn.setEnabled(self._scorer_ready and self.main_window._docking_worker is None)
+
     def _on_engine_changed(self):
         """Handle engine selection changes."""
         engine_name = self._engine_combo.currentData()
@@ -228,14 +359,16 @@ class DockingTab(QWidget):
                                                           self._exhaustiveness_input.text())
         scoring, exhaustiveness = self._engine_choices.get(engine_name, ('vina', '384' if engine_name == 'DSDP' else '32'))
         choices = docking.scoring_options(engine_name)
-        self._scoring_combo.clear()
-        self._scoring_combo.addItems(choices)
-        self._scoring_combo.setCurrentText(scoring if scoring in choices else choices[0])
+        with QSignalBlocker(self._scoring_combo):
+            self._scoring_combo.clear()
+            self._scoring_combo.addItems(choices)
+            self._scoring_combo.setCurrentText(scoring if scoring in choices else choices[0])
         self._scoring_combo.setEnabled(len(choices) > 1)
         self._scoring_label.setEnabled(len(choices) > 1)
         self._exhaustiveness_input.setText(exhaustiveness)
         self._previous_engine = engine_name
         self._backend_options.setEnabled(engine_name == docking.DEFAULT_ENGINE)
+        self._refresh_scorer()
         
         # Disable Energy Range for DSDP and gnina
         if engine_name in ["DSDP", "gnina"]:
@@ -266,7 +399,7 @@ class DockingTab(QWidget):
 
     def start_docking(self):
         """Start the molecular docking process."""
-        if self.main_window._docking_worker is not None:
+        if not self._scorer_ready or self.main_window._docking_worker is not None:
             return
         try:
             # Validate output directory
@@ -442,7 +575,7 @@ class DockingTab(QWidget):
     
     def _on_local_worker_stopped(self):
         self.main_window._docking_worker = None
-        self._start_docking_btn.setEnabled(True)
+        self._start_docking_btn.setEnabled(self._scorer_ready)
         self._load_results_btn.setEnabled(self._engine_combo.currentData() in ("DSDP", "gnina"))
 
     def _on_docking_finished(self, results, result_dir=None):
