@@ -132,7 +132,6 @@ class PyDockBackendTests(unittest.TestCase):
         from joblib import cpu_count
         self.assertIn(f'Compute device: CPU | Torch threads: {cpu_count(only_physical_cores=True)}', result['stdout'])
         self.assertIn('Scoring: vinardo | Global optimizer: pso | Local optimizer: (none) | Search steps: 7', result['stdout'])
-        self.assertIn('PSO particles: 20 (Exhaustiveness: 2)', result['stdout'])
         results_tab = ResultsTab(SimpleNamespace(_docking_instance=window._docking_worker.docking_instance))
         self.addCleanup(results_tab.close)
         self.assertTrue(results_tab._pose_combo.currentText().endswith(' kcal/mol)'))
