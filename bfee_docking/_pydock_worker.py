@@ -12,6 +12,35 @@ from time import perf_counter
 from .flexible_pose import validate_named_models
 
 
+def _configure_device(torch, choice):
+    if choice == 'cpu':
+        from joblib import cpu_count
+        torch.set_num_threads(cpu_count(only_physical_cores=True))
+        return 'cpu', f'CPU | Torch threads: {torch.get_num_threads()}'
+    if not torch.version.cuda or not torch.cuda.is_available():
+        raise RuntimeError('GPU requested, but CUDA is unavailable in this Python environment. '
+                           'Install a compatible CUDA build of PyTorch and driver, or select CPU.')
+    devices = []
+    errors = []
+    for index in range(torch.cuda.device_count()):
+        try:
+            props = torch.cuda.get_device_properties(index)
+            devices.append((props.total_memory, index, props.name))
+        except RuntimeError as exc:
+            errors.append(f'cuda:{index}: {exc}')
+    for memory, index, name in sorted(devices, key=lambda dev: (-dev[0], dev[1])):
+        device = f'cuda:{index}'
+        try:
+            # Enumeration alone does not guarantee this Torch build can execute kernels here.
+            torch.ones(1, device=device).add_(1).item()
+            torch.cuda.set_device(index)
+        except RuntimeError as exc:
+            errors.append(f'{device}: {exc}')
+            continue
+        return device, f'{device} | {name} | total VRAM: {memory / 2**30:.2f} GiB'
+    raise RuntimeError('No usable CUDA device. ' + ' | '.join(errors))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("receptor", "ligand", "out"):
@@ -22,6 +51,10 @@ def main(argv=None):
         for axis in "xyz":
             parser.add_argument(f"--{prefix}_{axis}", type=float, required=True)
     parser.add_argument("--scoring", required=True)
+    parser.add_argument("--device", choices=('cpu', 'cuda'), required=True)
+    parser.add_argument("--global_optimizer", required=True)
+    parser.add_argument("--local_optimizer")
+    parser.add_argument("--search_steps", type=int, required=True)
     parser.add_argument("--exhaustiveness", type=int, required=True)
     parser.add_argument("--num_modes", type=int, required=True)
     parser.add_argument("--energy_range", type=float, required=True)
@@ -35,11 +68,18 @@ def main(argv=None):
     from pydock.io.reader import iter_ligands
     from pydock.io.writer import PoseWriter
 
-    torch.set_num_threads(1)  # Match the backend CLI CPU default.
+    device, device_description = _configure_device(torch, args.device)
+    print(f'Compute device: {device_description}', flush=True)
+    refine = args.local_optimizer is not None
+    if not refine and args.global_optimizer != 'pso':
+        raise ValueError('Local Optimization None is only supported with PSO.')
     space = SearchSpace((args.center_x, args.center_y, args.center_z),
                         (args.size_x, args.size_y, args.size_z))
     config = DockingConfig(scoring=args.scoring, exhaustiveness=args.exhaustiveness,
-                           num_modes=args.num_modes, energy_range=args.energy_range)
+                           num_modes=args.num_modes, energy_range=args.energy_range, search_steps=args.search_steps,
+                           global_optimizer=args.global_optimizer, refine=refine,
+                           # DockingConfig validates the name even if no local optimizer is constructed.
+                           local_optimizer=args.local_optimizer if refine else 'bfgs')
     with closing(iter_ligands(args.ligand, seed=config.seed, smina=True)) as records:
         ligand = next(records, None)
         if ligand is None:
@@ -49,10 +89,13 @@ def main(argv=None):
     receptor = prepare_receptor(args.receptor, flexres=args.flexres)
     if args.flexres and not receptor.flex:
         raise ValueError("None of the selected residues has a rotatable side chain.")
-    engine = DockingEngine(receptor, config, space, device="cpu")
+    engine = DockingEngine(receptor, config, space, device=device)
 
     report = logging.Logger(__name__, logging.INFO)
     report.addHandler(logging.StreamHandler(sys.stdout))
+    report.info("Scoring: %s | Global optimizer: %s | Local optimizer: %s | Search steps: %d",
+                config.scoring, config.global_optimizer, args.local_optimizer if refine else '(none)',
+                config.search_steps)
     if receptor.skipped:
         report.info("Skipped non-rotatable residues: %s", ", ".join(receptor.skipped))
     loop_start = perf_counter()

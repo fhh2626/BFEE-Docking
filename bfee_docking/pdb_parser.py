@@ -10,9 +10,11 @@ import shutil
 import string
 import subprocess
 import sys
+import tempfile
 import textwrap
 
 from . import third_party_tools
+from .pymol_viewer import launch_pymol
 
 # Add third_party directory to Python path for bundled packages (e.g., pocketeer)
 third_party_tools.add_third_party_to_path()
@@ -984,34 +986,40 @@ class PDBParser:
     def _open_pdb_only(
         self,
         pdb_path: pathlib.Path,
-    ) -> None:
+    ) -> subprocess.Popen:
         """Open the PDB in PyMOL showing only the protein."""
-        if not pdb_path.exists():
+        return self._open_protein_preview(pdb_path, "set orthoscopic, 1\n")
+
+    @staticmethod
+    def _open_protein_preview(pdb_path: pathlib.Path, script_content: str) -> subprocess.Popen:
+        if not pdb_path.is_file():
             raise FileNotFoundError(f"PDB file not found: {pdb_path}")
-
-        script_content = "set orthoscopic, 1\n"
-        pml_path = pdb_path.with_name(f"{pdb_path.stem}_view.pml")
-        pml_path.write_text(script_content, encoding="utf-8")
-
-        cmd = ["pymol", str(pdb_path), str(pml_path)]
+        preview = pathlib.Path(tempfile.mkdtemp(prefix='bfee-pymol-'))
         try:
-            subprocess.run(cmd, check=True)
-        finally:
-            if pml_path.exists():
-                pml_path.unlink()
+            suffixes = [suffix.lower() for suffix in pdb_path.suffixes]
+            compression = suffixes.pop() if suffixes and suffixes[-1] in ('.gz', '.bz2') else ''
+            # Preview only coordinate files; never ask PyMOL to run an input as a script.
+            extension = suffixes[-1] if suffixes and suffixes[-1] in ('.pdb', '.ent', '.pdbqt', '.cif', '.mmcif') else '.pdb'
+            receptor = preview / f'receptor{extension}{compression}'
+            shutil.copyfile(pdb_path, receptor)
+            script = preview / 'view.pml'
+            script.write_text(script_content, encoding='utf-8')
+            return launch_pymol(['pymol', receptor.name, script.name], preview)
+        except BaseException:
+            shutil.rmtree(preview, ignore_errors=True)
+            raise
 
     def _open_pdb_with_box(
         self,
         pdb_path: pathlib.Path,
         line_width: float = 10.0,
-    ) -> None:
+    ) -> subprocess.Popen:
         """
         Open the PDB in PyMOL and draw the docking box if available.
         Falls back to protein-only view when `_docking_region` is None.
         """
         if self._docking_region is None:
-            self._open_pdb_only(pdb_path)
-            return
+            return self._open_pdb_only(pdb_path)
 
         center, side_length = self._docking_region
         cx, cy, cz = (float(c) for c in center)
@@ -1047,15 +1055,7 @@ class PDBParser:
             cmd.set('cgo_line_width', {line_width}, 'box')
             python end
         """)
-        pml_path = pdb_path.with_name(f"{pdb_path.stem}_view.pml")
-        pml_path.write_text(script_content, encoding="utf-8")
-
-        cmd = ["pymol", str(pdb_path), str(pml_path)]
-        try:
-            subprocess.run(cmd, check=True)
-        finally:
-            if pml_path.exists():
-                pml_path.unlink()
+        return self._open_protein_preview(pdb_path, script_content)
 
     def _collect_hetatm_molecules(self) -> None:
         """
@@ -1114,20 +1114,20 @@ class PDBParser:
         """Get the list of available HETATM labels (e.g., '(LIG:A)')."""
         return self._hetatm_labels.copy()
 
-    def open_input_pdb(self) -> None:
+    def open_input_pdb(self) -> subprocess.Popen:
         """Open the input PDB file in PyMOL (protein only)."""
-        self._open_pdb_only(self._input_pdb)
+        return self._open_pdb_only(self._input_pdb)
 
-    def open_output_pdb_only(self) -> None:
+    def open_output_pdb_only(self) -> subprocess.Popen:
         """Open the output PDB file in PyMOL (protein only)."""
-        self._open_pdb_only(self._output_pdb)
+        return self._open_pdb_only(self._output_pdb)
 
     def open_output_pdb_with_box(
         self,
         line_width: float = 3.0,
-    ) -> None:
+    ) -> subprocess.Popen:
         """Open the output PDB file in PyMOL, with docking box if available."""
-        self._open_pdb_with_box(self._output_pdb, line_width=line_width)
+        return self._open_pdb_with_box(self._output_pdb, line_width=line_width)
 
     def detect_flexible_residues(self, margin: float | collections.abc.Sequence[float] = 0.0) -> list[str]:
         """

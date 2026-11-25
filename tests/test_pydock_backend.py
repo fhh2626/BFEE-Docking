@@ -11,8 +11,10 @@ from unittest.mock import Mock, patch
 
 from PySide6.QtWidgets import QApplication
 
-from bfee_docking.docking import DEFAULT_ENGINE, Docking, _launch_pymol
+from bfee_docking import docking as docking_module
+from bfee_docking.docking import DEFAULT_ENGINE, Docking
 from bfee_docking.tabs.docking_tab import DockingTab
+from bfee_docking.tabs.results_tab import ResultsTab
 
 
 def pdbqt_atom(serial, name, xyz, atom_type='C', residue='LIG', number=1):
@@ -62,6 +64,181 @@ class PyDockBackendTests(unittest.TestCase):
         self.assertFalse(tab._scoring_combo.isEnabled())
         self.assertFalse(tab._flexible_residues_input.isEnabled())
 
+    def test_engine_round_trips_restore_valid_scoring_and_optimizer_controls(self):
+        tab = DockingTab(SimpleNamespace(_docking_worker=None))
+        self.addCleanup(tab.close)
+        self.assertEqual(tab._global_optimizer_combo.currentText(), 'PSO')
+        self.assertEqual(tab._local_optimizer_combo.currentText(), 'None')
+        self.assertEqual(tab._device_combo.currentData(), 'cpu')
+        tab._device_combo.setCurrentText('GPU')
+        tab._local_optimizer_combo.setCurrentText('BFGS')
+        tab._global_optimizer_combo.setCurrentText('Monte Carlo')
+        self.assertEqual(tab._local_optimizer_combo.findData('none'), -1)
+        self.assertEqual(tab._local_optimizer_combo.currentText(), 'BFGS')
+        tab._global_optimizer_combo.setCurrentText('PSO')
+        self.assertEqual(tab._local_optimizer_combo.currentText(), 'None')
+        self.assertEqual(tab._search_steps_input.value(), 24)
+        self.assertEqual(tab._search_steps_input.minimum(), 1)
+        tab._search_steps_input.setValue(37)
+        tab._scoring_combo.setCurrentText('vinardo')
+        tab._global_optimizer_combo.setCurrentText('Monte Carlo')
+        tab._exhaustiveness_input.setText('16')
+        for engine in ('DSDP', 'gnina', 'vina-new', 'qvina2', 'smina', 'qvinaw', 'vina-classic'):
+            with self.subTest(engine=engine):
+                tab._engine_combo.setCurrentText(engine)
+                self.assertFalse(tab._global_optimizer_combo.isEnabled())
+                self.assertFalse(tab._local_optimizer_combo.isEnabled())
+                self.assertFalse(tab._search_steps_input.isEnabled())
+                self.assertFalse(tab._device_combo.isEnabled())
+                self.assertEqual(tab._cnn_mode_combo.isEnabled(), engine == 'gnina')
+                variable = engine in ('gnina', 'vina-new', 'smina')
+                self.assertEqual(tab._scoring_combo.isEnabled(), variable)
+                self.assertEqual([tab._scoring_combo.itemText(i) for i in range(tab._scoring_combo.count())],
+                                 ['vina', 'vinardo'] if variable else ['vina'])
+                if engine == 'DSDP':
+                    self.assertEqual(tab._exhaustiveness_input.text(), '384')
+                tab._engine_combo.setCurrentIndex(tab._engine_combo.findData(DEFAULT_ENGINE))
+                self.assertTrue(tab._scoring_combo.isEnabled())
+                self.assertEqual(tab._scoring_combo.currentText(), 'vinardo')
+                self.assertEqual(tab._exhaustiveness_input.text(), '16')
+                self.assertTrue(tab._global_optimizer_combo.isEnabled())
+                self.assertTrue(tab._local_optimizer_combo.isEnabled())
+                self.assertTrue(tab._search_steps_input.isEnabled())
+                self.assertTrue(tab._device_combo.isEnabled())
+                self.assertEqual(tab._device_combo.currentData(), 'cuda')
+                self.assertEqual(tab._search_steps_input.value(), 37)
+                self.assertEqual(tab._global_optimizer_combo.currentData(), 'monte_carlo')
+
+    @unittest.skipUnless(importlib.util.find_spec('pydock') and importlib.util.find_spec('torch'),
+                         'PyDock Torch is not installed')
+    def test_gui_start_passes_default_optimizers_to_real_worker(self):
+        window = SimpleNamespace(_output_directory=self.output, _protein_parser=Mock(), _docking_worker=None,
+                                 _ligand_pdbqt_files=[self.ligand], _ligand_smiles_list=['C'], _results_tab=Mock())
+        window._protein_parser.get_generated_pdbqt_path.return_value = self.receptor
+        window._protein_parser.get_generated_docking_range.return_value = [[3, 0, 0], [6, 6, 6]]
+        tab = DockingTab(window)
+        self.addCleanup(tab.close)
+        tab._exhaustiveness_input.setText('2')
+        tab._search_steps_input.setValue(7)
+        tab._scoring_combo.setCurrentText('vinardo')
+        with patch('bfee_docking.tabs.docking_tab.DockingWorker.start'):
+            tab.start_docking()
+        result, = window._docking_worker.docking_instance.run_docking()
+        self.assertTrue(result['success'], result)
+        from joblib import cpu_count
+        self.assertIn(f'Compute device: CPU | Torch threads: {cpu_count(only_physical_cores=True)}', result['stdout'])
+        self.assertIn('Scoring: vinardo | Global optimizer: pso | Local optimizer: (none) | Search steps: 7', result['stdout'])
+        results_tab = ResultsTab(SimpleNamespace(_docking_instance=window._docking_worker.docking_instance))
+        self.addCleanup(results_tab.close)
+        self.assertTrue(results_tab._pose_combo.currentText().endswith(' kcal/mol)'))
+
+    @unittest.skipUnless(importlib.util.find_spec('pydock') and importlib.util.find_spec('torch'),
+                         'PyDock Torch is not installed')
+    def test_metadata_plugins_reach_worker_and_keep_score_unitless(self):
+        from bfee_docking import _pydock_worker
+        from pydock.optimization import registry as optimizers
+        from pydock.scoring import registry as scorers
+        from pydock.scoring.base import ScoringModel
+
+        class CustomScore(ScoringModel):
+            supports_gradients = True
+
+            def forward(self, batch):
+                return batch.coords.square().sum(dim=(-1, -2))
+
+        scorer = Mock(side_effect=lambda system: CustomScore(), supports_gradients=True)
+        global_opt = Mock(side_effect=optimizers._pso)
+        local_opt = Mock(side_effect=optimizers.BFGSOptimizer)
+        entries = {
+            'pydock.scorers': [Mock(load=Mock(return_value=scorer))],
+            'pydock.global_optimizers': [Mock(load=Mock(return_value=global_opt))],
+            'pydock.local_optimizers': [Mock(load=Mock(return_value=local_opt)),
+                                        Mock(load=Mock(return_value=local_opt))],
+        }
+        for group in entries.values():
+            group[0].name = '-plugin'
+        entries['pydock.local_optimizers'][1].name = 'None'
+
+        def metadata(*, group, name=None):
+            return tuple(ep for ep in entries[group] if name is None or ep.name == name)
+
+        def run_worker(cmd, **kwargs):
+            with patch.object(_pydock_worker, '_configure_device', return_value=('cpu', 'CPU')):
+                _pydock_worker.main(cmd[3:])
+            return subprocess.CompletedProcess(cmd, 0, '', '')
+
+        window = SimpleNamespace(_output_directory=self.output, _protein_parser=Mock(), _docking_worker=None,
+                                 _ligand_pdbqt_files=[self.ligand], _ligand_smiles_list=['C'], _results_tab=Mock())
+        window._protein_parser.get_generated_pdbqt_path.return_value = self.receptor
+        window._protein_parser.get_generated_docking_range.return_value = [[3, 0, 0], [6, 6, 6]]
+        docking_module._backend_plugins.cache_clear()
+        self.addCleanup(docking_module._backend_plugins.cache_clear)
+        with (patch.object(docking_module, 'entry_points', side_effect=metadata),
+              patch.object(optimizers, 'entry_points', side_effect=metadata),
+              patch.object(scorers, 'entry_points', side_effect=metadata),
+              patch('bfee_docking.tabs.docking_tab.DockingWorker.start'),
+              patch('bfee_docking.docking.subprocess.run', side_effect=run_worker)):
+            tab = DockingTab(window)
+            self.addCleanup(tab.close)
+            self.assertIsNone(tab._local_optimizer_combo.currentData())
+            for name in ('Monte Carlo', 'PSO'):
+                tab._global_optimizer_combo.setCurrentText(name)
+                self.assertGreaterEqual(tab._local_optimizer_combo.findData('None'), 0)
+                self.assertGreaterEqual(tab._local_optimizer_combo.findText('None (plugin)'), 0)
+            tab._scoring_combo.setCurrentText('-plugin')
+            tab._exhaustiveness_input.setText('1')
+            tab._search_steps_input.setValue(1)
+            for local_name in ('None', '-plugin'):
+                with self.subTest(local_name=local_name):
+                    if local_name == '-plugin':
+                        tab._global_optimizer_combo.setCurrentIndex(tab._global_optimizer_combo.findData('-plugin'))
+                    tab._local_optimizer_combo.setCurrentIndex(tab._local_optimizer_combo.findData(local_name))
+                    window._docking_worker = None
+                    tab.start_docking()
+                    instance = window._docking_worker.docking_instance
+                    result, = instance.run_docking()
+                    self.assertTrue(result['success'], result)
+                    results_tab = ResultsTab(SimpleNamespace(_docking_instance=instance))
+                    self.addCleanup(results_tab.close)
+                    self.assertRegex(results_tab._pose_combo.currentText(), r'^0 \(-?\d+\.\d\d\)$')
+                    local_opt.assert_called_once_with()
+                    local_opt.reset_mock()
+        global_opt.assert_called_once_with()
+        self.assertEqual(scorer.call_count, 2)
+
+    def test_duplicate_plugins_are_excluded_with_an_explanation(self):
+        def metadata(*, group):
+            return [SimpleNamespace(name='duplicate'), SimpleNamespace(name='duplicate')]
+
+        docking_module._backend_plugins.cache_clear()
+        self.addCleanup(docking_module._backend_plugins.cache_clear)
+        with patch.object(docking_module, 'entry_points', side_effect=metadata):
+            tab = DockingTab(SimpleNamespace(_docking_worker=None))
+            self.addCleanup(tab.close)
+            for combo, kwarg in ((tab._scoring_combo, 'scoring'),
+                                 (tab._local_optimizer_combo, 'local_optimizer'),
+                                 (tab._global_optimizer_combo, 'global_optimizer')):
+                self.assertEqual(combo.findText('duplicate'), -1)
+                self.assertIn('multiple installed PyDock providers', combo.toolTip())
+                with self.assertRaisesRegex(ValueError, 'Ambiguous PyDock .*duplicate.*multiple installed providers'):
+                    self.docking(**{kwarg: 'duplicate'})
+
+    def test_gpu_selection_uses_largest_compatible_card_and_never_falls_back_to_cpu(self):
+        from bfee_docking._pydock_worker import _configure_device
+        torch = Mock()
+        torch.cuda.device_count.return_value = 3
+        torch.cuda.get_device_properties.side_effect = lambda i: SimpleNamespace(name=f'GPU {i}', total_memory=(8, 32, 16)[i]*2**30)
+        dev, _ = _configure_device(torch, 'cuda')
+        self.assertEqual(dev, 'cuda:1')
+        torch.cuda.set_device.assert_called_once_with(1)
+        torch.ones.side_effect = [RuntimeError('unsupported architecture'), Mock()]
+        dev, _ = _configure_device(torch, 'cuda')
+        self.assertEqual(dev, 'cuda:2')
+        torch.cuda.is_available.return_value = False
+        with self.assertRaisesRegex(RuntimeError, 'CUDA is unavailable'):
+            _configure_device(torch, 'cuda')
+        torch.set_num_threads.assert_not_called()
+
     def test_backend_missing_leaves_native_engines_available(self):
         with patch('bfee_docking.docking.importlib.util.find_spec', return_value=None):
             with self.assertRaisesRegex(RuntimeError, 'needs pydock-torch and PyTorch'):
@@ -69,26 +246,6 @@ class PyDockBackendTests(unittest.TestCase):
             with patch('bfee_docking.docking.third_party_tools.get_docking_executable', return_value='smina') as executable:
                 self.docking(engine='smina')
             executable.assert_called_once_with('smina')
-
-    def test_pymol_exit_is_logged_outside_the_launch_call(self):
-        command = ['pymol', '-d', 'zoom']
-        with patch('bfee_docking.docking.subprocess.Popen') as spawn, patch('bfee_docking.docking.threading.Thread') as thread:
-            viewer = spawn.return_value
-            viewer.wait.return_value = 3221225477
-            preview = self.root / 'viewer'
-            preview.mkdir()
-            _launch_pymol(command, preview)
-            spawn.assert_called_once_with(command, stdin=subprocess.DEVNULL)
-            self.assertTrue(preview.is_dir())
-            viewer.wait.assert_not_called()
-            thread.return_value.start.assert_called_once_with()
-            with self.assertLogs('bfee_docking.docking', level='WARNING') as log:
-                thread.call_args.kwargs['target']()
-            self.assertIn('0xC0000005' if os.name == 'nt' else '3221225477', log.output[0])
-            self.assertFalse(preview.exists())
-        with patch('bfee_docking.docking.subprocess.Popen', side_effect=FileNotFoundError):
-            with self.assertRaisesRegex(FileNotFoundError, 'PyMOL executable not found'):
-                _launch_pymol(command, preview)
 
     def test_simultaneous_previews_snapshot_inputs_and_report_missing_receptor(self):
         poses = self.root / 'name with spaces, and; punctuation.pdbqt'
@@ -103,18 +260,16 @@ class PyDockBackendTests(unittest.TestCase):
                 docking.open_results(0, 0)
                 argv, preview = launch.call_args.args
                 self.addCleanup(shutil.rmtree, preview)
-                self.assertEqual(argv[1:3], [str(preview / 'bfee_receptor.pdbqt'), str(preview / 'bfee_ligand.pdbqt')])
+                self.assertEqual(argv[1:3], ['bfee_receptor.pdbqt', 'bfee_ligand.pdbqt'])
                 self.assertNotIn(poses.stem, argv[-1])
-                self.assertEqual(Path(argv[2]).read_bytes(), poses.read_bytes())
+                self.assertEqual((preview / argv[2]).read_bytes(), poses.read_bytes())
             first, second = [call.args[1] for call in launch.call_args_list]
             self.assertNotEqual(first, second)
             self.assertNotEqual((first / 'bfee_receptor.pdbqt').read_bytes(), (second / 'bfee_receptor.pdbqt').read_bytes())
             self.receptor.unlink()
-            failed = self.root / 'failed-preview'
-            failed.mkdir()
-            with patch('bfee_docking.docking.tempfile.mkdtemp', return_value=str(failed)), self.assertRaises(FileNotFoundError):
+            with patch('bfee_docking.docking.tempfile.mkdtemp') as create, self.assertRaises(FileNotFoundError):
                 docking.open_results(0, 0)
-            self.assertFalse(failed.exists())
+            create.assert_not_called()
             self.assertEqual(launch.call_count, 2)
 
     def test_matches_pose_scores_by_model_not_stdout(self):
@@ -123,7 +278,8 @@ class PyDockBackendTests(unittest.TestCase):
             receptor = Path(cmd[cmd.index('--receptor') + 1])
             self.assertNotEqual(receptor, self.receptor)
             self.assertEqual(receptor.read_bytes(), self.receptor.read_bytes())
-            for flag, value in [('--ligand', str(self.ligand)), ('--scoring', 'vinardo'),
+            self.assertIn('--scoring=vinardo', cmd)
+            for flag, value in [('--ligand', str(self.ligand)),
                                 ('--exhaustiveness', '2'), ('--num_modes', '2'), ('--energy_range', '3.0')]:
                 self.assertEqual(cmd[cmd.index(flag) + 1], value)
             self.assertIn('--center_x=-1e-05', cmd)
@@ -153,6 +309,7 @@ class PyDockBackendTests(unittest.TestCase):
 
         def fake_smina(cmd, **kwargs):
             self.assertEqual(cmd[0], 'smina.exe')
+            self.assertNotIn('--search_steps', cmd)
             self.assertNotIn('-m', cmd)
             self.assertEqual(cmd[cmd.index('--flexres') + 1], 'A:82')
             self.assertEqual(Path(cmd[cmd.index('--out_flex') + 1]), self.output / 'ligand_out_flex_res.pdbqt')
@@ -319,7 +476,7 @@ class PyDockBackendTests(unittest.TestCase):
             flexible.open_results(0, 0)
             command, preview = commands.call_args.args
             self.addCleanup(shutil.rmtree, preview)
-            self.assertIn(str(preview / 'flex_residues.pdb'), command)
+            self.assertIn('flex_residues.pdb', command)
         render = preview / 'bfee_receptor.pdbqt'
         remaining = render.read_text(encoding='ascii')
         self.assertIn('ALA A  83', remaining)

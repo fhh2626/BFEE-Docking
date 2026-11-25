@@ -11,6 +11,9 @@ from PySide6.QtWidgets import (
 )
 
 
+from ..pymol_viewer import watch_pymol
+
+
 class _PoseComboStyle(QProxyStyle):
     def styleHint(self, hint, option=None, widget=None, returnData=None):
         # A menu-style popup ignores maxVisibleItems and uses scroll arrows.
@@ -234,10 +237,12 @@ class ResultsTab(QWidget):
         selected_pose = self._pose_combo.currentData() if molecule == self._pose_molecule else None
         self._pose_molecule = molecule
         self._select_molecule_row(molecule)
+        unit = self.main_window._docking_instance.get_score_unit() if affinities else None
+        suffix = f" {unit}" if unit else ""
         with QSignalBlocker(self._pose_combo):
             self._pose_combo.clear()
             for index, affinity in enumerate(affinities):
-                self._pose_combo.addItem(f"{index} ({affinity:.2f} kcal/mol)", index)
+                self._pose_combo.addItem(f"{index} ({affinity:.2f}{suffix})", index)
             if affinities:
                 index = self._pose_combo.findData(selected_pose) if selected_pose is not None else -1
                 self._pose_combo.setCurrentIndex(max(0, index))
@@ -270,7 +275,8 @@ class ResultsTab(QWidget):
         if selection is None:
             return
         try:
-            self.main_window._docking_instance.open_results(*selection)
+            process = self.main_window._docking_instance.open_results(*selection)
+            watch_pymol(process, self, self.main_window._show_error)
         except Exception as e:
             self.main_window._show_error("Error", f"Error opening PyMOL:\n{e}")
 

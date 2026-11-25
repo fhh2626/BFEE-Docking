@@ -2,7 +2,7 @@ import pathlib
 import traceback
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-    QGroupBox, QDoubleSpinBox, QComboBox, QProgressBar, QFileDialog, QMessageBox
+    QGroupBox, QDoubleSpinBox, QSpinBox, QComboBox, QProgressBar, QFileDialog, QMessageBox
 )
 from PySide6.QtCore import QThread, Signal
 
@@ -42,6 +42,8 @@ class DockingTab(QWidget):
         super().__init__()
         self.main_window = main_window
         self._flexible_residues_need_review = False
+        self._previous_engine = None
+        self._engine_choices = {}
         self._setup_ui()
         
     def _setup_ui(self):
@@ -94,10 +96,9 @@ class DockingTab(QWidget):
         self._engine_combo.currentIndexChanged.connect(self._on_engine_changed)
         row2_layout.addWidget(self._engine_combo)
         
-        row2_layout.addWidget(QLabel("Scoring Function:"))
+        self._scoring_label = QLabel("Scoring Function:")
+        row2_layout.addWidget(self._scoring_label)
         self._scoring_combo = QComboBox()
-        self._scoring_combo.addItems(["vina", "vinardo"])
-        self._scoring_combo.setMaximumWidth(120)
         row2_layout.addWidget(self._scoring_combo)
         
         row2_layout.addWidget(QLabel("Flexible Residues:"))
@@ -110,11 +111,62 @@ class DockingTab(QWidget):
         row2_layout.addStretch()
         layout.addLayout(row2_layout)
         
-        # Row 3: Gnina-specific options (CNN mode)
+        self._backend_options = QWidget()
+        backend_layout = QVBoxLayout(self._backend_options)
+        backend_layout.setContentsMargins(0, 0, 0, 0)
+        opt_layout = QHBoxLayout()
+        backend_layout.addLayout(opt_layout)
+        opt_layout.addStretch()
+        opt_layout.addWidget(QLabel("BFEE-Docking Backend Options:"))
+        opt_layout.addWidget(QLabel("Global Optimization:"))
+        self._global_optimizer_combo = QComboBox()
+        labels = {'pso': 'PSO', 'monte_carlo': 'Monte Carlo', 'bfgs': 'BFGS'}
+        for name in docking.backend_options('global_optimizers', docking.PYDOCK_GLOBAL_OPTIMIZERS):
+            label = labels[name] if name in docking.PYDOCK_GLOBAL_OPTIMIZERS else f'{name} (plugin)'
+            self._global_optimizer_combo.addItem(label, name)
+        opt_layout.addWidget(self._global_optimizer_combo)
+        opt_layout.addWidget(QLabel("Local Optimization:"))
+        self._local_optimizer_combo = QComboBox()
+        for name in docking.backend_options('local_optimizers', docking.PYDOCK_LOCAL_OPTIMIZERS):
+            label = labels[name] if name in docking.PYDOCK_LOCAL_OPTIMIZERS else f'{name} (plugin)'
+            self._local_optimizer_combo.addItem(label, name)
+        for combo, group, builtins in (
+            (self._scoring_combo, 'scorers', (*docking.PYDOCK_SCORERS, 'default')),
+            (self._global_optimizer_combo, 'global_optimizers', docking.PYDOCK_GLOBAL_OPTIMIZERS),
+            (self._local_optimizer_combo, 'local_optimizers', docking.PYDOCK_LOCAL_OPTIMIZERS),
+        ):
+            excluded = docking.ambiguous_backend_plugins(group, builtins)
+            if excluded:
+                combo.setToolTip('Unavailable (multiple installed PyDock providers): ' + ', '.join(excluded))
+        self._global_optimizer_combo.currentIndexChanged.connect(self._on_global_optimizer_changed)
+        self._on_global_optimizer_changed()
+        opt_layout.addWidget(self._local_optimizer_combo)
+        opt_layout.addStretch()
+
+        steps_layout = QHBoxLayout()
+        steps_layout.addStretch()
+        steps_layout.addWidget(QLabel("Search Steps:"))
+        self._search_steps_input = QSpinBox()
+        self._search_steps_input.setRange(1, 2_147_483_647)
+        self._search_steps_input.setValue(docking.DEFAULT_SEARCH_STEPS)
+        self._search_steps_input.setToolTip("Number of PSO swarm updates or Monte Carlo steps per trajectory.")
+        steps_layout.addWidget(self._search_steps_input)
+        steps_layout.addWidget(QLabel("Compute Device:"))
+        self._device_combo = QComboBox()
+        self._device_combo.addItem('CPU', 'cpu')
+        self._device_combo.addItem('GPU', 'cuda')
+        self._device_combo.setToolTip('CPU prefers a physical core count when available. GPU selects the CUDA device with the most total memory.')
+        steps_layout.addWidget(self._device_combo)
+        steps_layout.addStretch()
+        backend_layout.addLayout(steps_layout)
+        layout.addWidget(self._backend_options)
+
+        # GNINA-specific options
         row3_layout = QHBoxLayout()
         row3_layout.addStretch()
         
-        row3_layout.addWidget(QLabel("CNN Mode:"))
+        self._cnn_mode_label = QLabel("CNN Mode (GNINA):")
+        row3_layout.addWidget(self._cnn_mode_label)
         self._cnn_mode_combo = QComboBox()
         self._cnn_mode_combo.addItems(["none", "rescore", "refinement", "all"])
         self._cnn_mode_combo.setCurrentText("rescore")  # Default to rescore
@@ -155,17 +207,34 @@ class DockingTab(QWidget):
         # Initialize the enabled/disabled state based on default engine
         self._on_engine_changed()
 
+    def _on_global_optimizer_changed(self):
+        combo = self._local_optimizer_combo
+        has_no_refinement = combo.itemData(0) is None
+        if self._global_optimizer_combo.currentData() == 'pso':
+            if not has_no_refinement:
+                combo.insertItem(0, 'None')
+            combo.setCurrentIndex(0)
+        else:
+            if has_no_refinement:
+                combo.removeItem(0)
+            combo.setCurrentIndex(combo.findData('bfgs'))
+
     def _on_engine_changed(self):
         """Handle engine selection changes."""
         engine_name = self._engine_combo.currentData()
-        if engine_name in docking.SCORING_ENGINES:
-            self._scoring_combo.setEnabled(True)
-        else:
-            # For other engines (qvina, vina-classic, DSDP), force 'vina' and disable selection
-            index = self._scoring_combo.findText("vina")
-            if index >= 0:
-                self._scoring_combo.setCurrentIndex(index)
-            self._scoring_combo.setEnabled(False)
+        if self._previous_engine is not None:
+            self._engine_choices[self._previous_engine] = (self._scoring_combo.currentText(),
+                                                          self._exhaustiveness_input.text())
+        scoring, exhaustiveness = self._engine_choices.get(engine_name, ('vina', '384' if engine_name == 'DSDP' else '32'))
+        choices = docking.scoring_options(engine_name)
+        self._scoring_combo.clear()
+        self._scoring_combo.addItems(choices)
+        self._scoring_combo.setCurrentText(scoring if scoring in choices else choices[0])
+        self._scoring_combo.setEnabled(len(choices) > 1)
+        self._scoring_label.setEnabled(len(choices) > 1)
+        self._exhaustiveness_input.setText(exhaustiveness)
+        self._previous_engine = engine_name
+        self._backend_options.setEnabled(engine_name == docking.DEFAULT_ENGINE)
         
         # Disable Energy Range for DSDP and gnina
         if engine_name in ["DSDP", "gnina"]:
@@ -178,18 +247,12 @@ class DockingTab(QWidget):
         # Only enable "Load Results (No Run)" button when engine is DSDP or gnina
         if engine_name in ["DSDP", "gnina"]:
             self._load_results_btn.setEnabled(self.main_window._docking_worker is None)
-            if engine_name == "DSDP":
-                self._exhaustiveness_input.setText("384")
-            else:
-                self._exhaustiveness_input.setText("32")
         else:
             self._load_results_btn.setEnabled(False)
         
         # CNN mode is only available for gnina
-        if engine_name == "gnina":
-            self._cnn_mode_combo.setEnabled(True)
-        else:
-            self._cnn_mode_combo.setEnabled(False)
+        self._cnn_mode_combo.setEnabled(engine_name == 'gnina')
+        self._cnn_mode_label.setEnabled(engine_name == 'gnina')
             
     def mark_flexible_residues_for_review(self):
         if self._flexible_residues_input.text().strip():
@@ -294,7 +357,12 @@ class DockingTab(QWidget):
                 energy_range=energy_range,
                 engine=engine,
                 flexible_residues=flexible_residues,
-                cnn_scoring=cnn_scoring
+                cnn_scoring=cnn_scoring,
+                **({'global_optimizer': self._global_optimizer_combo.currentData(),
+                    'local_optimizer': self._local_optimizer_combo.currentData(),
+                    'search_steps': self._search_steps_input.value(),
+                    'device': self._device_combo.currentData()}
+                   if engine == docking.DEFAULT_ENGINE else {}),
             )
             
             print("Docking object created")
@@ -305,6 +373,8 @@ class DockingTab(QWidget):
             print(f"  Scoring: {scoring}")
             print(f"  Energy range: {energy_range}")
             print(f"  Engine: {engine}")
+            if engine == docking.DEFAULT_ENGINE:
+                print(f"  Compute device requested: {self._device_combo.currentText()}")
             if flexible_residues:
                 print(f"  Flexible residues: {flexible_residues}")
             if engine == "gnina":

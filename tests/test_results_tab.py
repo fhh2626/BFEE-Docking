@@ -31,6 +31,8 @@ class ResultsTabTests(unittest.TestCase):
              "best_affinity": "N/A"},
         ]
         self.docking = Mock()
+        self.docking.get_score_unit.return_value = 'kcal/mol'
+        self.docking.open_results.return_value.poll.return_value = None
         self.docking.get_combined_results.return_value = self.rows
         self.docking.get_sorted_combined_results.return_value = [self.rows[1], self.rows[0], self.rows[2]]
         self.docking.get_redocking_range.side_effect = (
@@ -118,6 +120,32 @@ class ResultsTabTests(unittest.TestCase):
         self.assertEqual(self.results._pose_combo.currentData(), 0)
         self.assertTrue(self.results._apply_redocking_btn.isEnabled())
         self.assertFalse(self.results._pose_hint.text())
+
+    def test_missing_preview_inputs_are_reported_without_launch(self):
+        self.results.update_results_table()
+        receptor = self.output / 'receptor.pdbqt'
+        pose = self.output / 'pose.pdbqt'
+        flex = self.output / 'pose_flex.pdbqt'
+        docking = Docking.__new__(Docking)
+        docking._protein_pdbqt = receptor
+        docking._affinity_results = [[-7.23, -6.73]]
+        self.docking.open_results.side_effect = docking.open_results
+        for missing, label in ((receptor, 'Receptor PDBQT'), (pose, 'Output PDBQT'),
+                               (flex, 'Flexible residue pose')):
+            with self.subTest(missing=missing):
+                for path in (receptor, pose, flex):
+                    path.touch()
+                docking._docking_results = [dict(output=pose, type='flexible', engine='smina',
+                                                 flexible_residue_output=flex)]
+                missing.unlink()
+                with (patch('bfee_docking.docking._launch_pymol') as launch,
+                      patch('bfee_docking.docking.tempfile.mkdtemp') as snapshot):
+                    self.results._show_in_pymol_btn.click()
+                self.window._show_error.assert_called_once()
+                self.assertIn(label, self.window._show_error.call_args.args[1])
+                self.window._show_error.reset_mock()
+                launch.assert_not_called()
+                snapshot.assert_not_called()
 
     def test_long_pose_menu_can_scroll_and_actions_use_selected_pose(self):
         self.rows[0]["affinity"] = [-7.23] * 50
@@ -241,6 +269,7 @@ class ResultsTabTests(unittest.TestCase):
         atom = f'ATOM      1  C   LIG A   1    {1.0:8.3f}{2.0:8.3f}{3.0:8.3f}\n'
         flex.write_text(atom, encoding='ascii')
         candidate = object.__new__(Docking)
+        candidate._engine = 'DSDP'
         candidate._ligand_pdbqts = self.window._ligand_pdbqt_files
         candidate._ligand_smiles = self.window._ligand_smiles_list
         self.docking_tab._engine_combo.setCurrentText('DSDP')

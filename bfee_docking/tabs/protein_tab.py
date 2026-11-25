@@ -8,6 +8,7 @@ from PySide6.QtCore import QSignalBlocker, Qt
 
 from .. import pdb_parser
 from ..gui_utils import get_app_icon
+from ..pymol_viewer import watch_pymol
 
 class ProteinTab(QWidget):
     def __init__(self, main_window):
@@ -530,7 +531,8 @@ class ProteinTab(QWidget):
             return
         
         try:
-            self.main_window._protein_parser.open_output_pdb_only()
+            process = self.main_window._protein_parser.open_output_pdb_only()
+            watch_pymol(process, self, self.main_window._show_error)
         except Exception as e:
             self.main_window._show_error("Error", f"Error opening PyMOL:\n{str(e)}")
 
@@ -990,6 +992,7 @@ class ProteinTab(QWidget):
             return
         
         try:
-            self.main_window._protein_parser.open_output_pdb_with_box(line_width=5.0)
+            process = self.main_window._protein_parser.open_output_pdb_with_box(line_width=5.0)
+            watch_pymol(process, self, self.main_window._show_error)
         except Exception as e:
             self.main_window._show_error("Error", f"Error opening PyMOL with docking box:\n{str(e)}")

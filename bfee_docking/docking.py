@@ -4,8 +4,9 @@
 # Standard library imports
 import collections.abc
 import csv
+from functools import cache
+from importlib.metadata import entry_points
 import importlib.util
-import logging
 import math
 import os
 import pathlib
@@ -13,7 +14,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 
 # Third-party imports
 import MDAnalysis
@@ -25,30 +25,47 @@ import rdkit.Chem.rdFingerprintGenerator
 import rdkit.ML.Cluster.Butina
 
 from . import flexible_pose, third_party_tools
+from .pymol_viewer import launch_pymol as _launch_pymol
 
 DEFAULT_ENGINE = "pydock"
+DEFAULT_SEARCH_STEPS = 24
+PYDOCK_SCORERS = ('vina', 'vinardo')
+PYDOCK_GLOBAL_OPTIMIZERS = ('pso', 'monte_carlo')
+PYDOCK_LOCAL_OPTIMIZERS = ('bfgs',)
 DOCKING_ENGINES = (DEFAULT_ENGINE, "smina", "vina-new", "qvina2", "qvinaw", "vina-classic", "DSDP", "gnina")
 SCORING_ENGINES = frozenset((DEFAULT_ENGINE, "smina", "vina-new", "gnina"))
 FLEXIBLE_ENGINES = frozenset((DEFAULT_ENGINE, "smina", "gnina"))
 
 
-def _launch_pymol(command, preview):
-    """Start the external viewer without waiting on the Results tab's UI thread."""
-    try:
-        viewer = subprocess.Popen(command, stdin=subprocess.DEVNULL)
-    except FileNotFoundError as exc:
-        raise FileNotFoundError("PyMOL executable not found. Please ensure PyMOL is installed and in your PATH.") from exc
+@cache
+def _backend_plugins(group):
+    return collections.Counter(entry.name for entry in entry_points(group=f'pydock.{group}'))
 
-    def report_exit():
-        try:
-            status = viewer.wait()
-            if status:
-                code = f"0x{status & 0xffffffff:08X}" if os.name == "nt" else str(status)
-                logging.getLogger(__name__).warning("PyMOL exited with status %s. See the viewer's console output.", code)
-        finally:
-            shutil.rmtree(preview, ignore_errors=True)
 
-    threading.Thread(target=report_exit, name="pymol-viewer", daemon=True).start()
+def backend_options(group, builtins):
+    """List built-ins and unambiguous plugins without loading Torch into Qt."""
+    return (*builtins, *(name for name, count in sorted(_backend_plugins(group).items())
+                         if count == 1 and name not in builtins))
+
+
+def ambiguous_backend_plugins(group, builtins):
+    return tuple(name for name, count in sorted(_backend_plugins(group).items())
+                 if count > 1 and name not in builtins)
+
+
+def _check_backend_choice(group, builtins, choice):
+    if choice in ambiguous_backend_plugins(group, builtins):
+        raise ValueError(f"Ambiguous PyDock {group} entry point {choice!r}: multiple installed providers.")
+    if choice not in backend_options(group, builtins):
+        raise ValueError(f"Unsupported PyDock {group} choice {choice!r}")
+
+
+def scoring_options(engine):
+    if engine == DEFAULT_ENGINE:
+        # PyDock's 'default' is the same potential as vina.
+        return tuple(name for name in backend_options('scorers', (*PYDOCK_SCORERS, 'default'))
+                     if name != 'default')
+    return ('vina', 'vinardo') if engine in SCORING_ENGINES else ('vina',)
 
 
 class Docking:
@@ -86,7 +103,9 @@ class Docking:
         energy_range: float = 3.0,
         engine: str = DEFAULT_ENGINE,
         flexible_residues: str = "",
-        cnn_scoring: str = "rescore"
+        cnn_scoring: str = "rescore",
+        *, global_optimizer: str = "monte_carlo", local_optimizer: str | None = "bfgs",
+        search_steps: int = DEFAULT_SEARCH_STEPS, device: str = 'cpu',
     ):
         """
         Initialize the Docking class.
@@ -114,6 +133,10 @@ class Docking:
                              Used by PyDock Torch, smina, and gnina. Empty string means no flexible residues.
             cnn_scoring: CNN scoring mode for gnina ('none', 'rescore', 'refinement', 'all').
                         Default is 'rescore'. Only used when engine is 'gnina'.
+            global_optimizer, local_optimizer: PyDock optimizer identifiers. Direct API calls
+                retain the Monte Carlo/BFGS defaults. Pass None to skip refinement with PSO.
+            search_steps: Number of global search rounds (PyDock only, default: 24).
+            device: 'cpu' or 'cuda' for PyDock. 'cuda' uses the compatible GPU with the most total memory.
         
         Raises:
             FileNotFoundError: If protein PDBQT file doesn't exist.
@@ -146,13 +169,31 @@ class Docking:
         self._engine = engine
 
         # Validate and store scoring function based on engine
-        if engine in SCORING_ENGINES:
-            if scoring not in ["vina", "vinardo"]:
-                raise ValueError(f"Scoring must be 'vina' or 'vinardo', got '{scoring}'")
+        if engine == DEFAULT_ENGINE:
+            _check_backend_choice('scorers', (*PYDOCK_SCORERS, 'default'), scoring)
+            self._scoring = scoring
+        elif engine in SCORING_ENGINES:
+            if scoring not in scoring_options(engine):
+                raise ValueError(f"Unsupported scoring function {scoring!r} for {engine}")
             self._scoring = scoring
         else:
             self._scoring = "vina"
 
+        if engine == DEFAULT_ENGINE and (type(search_steps) is not int or search_steps < 1):
+            raise ValueError('search_steps must be a positive integer')
+        if engine == DEFAULT_ENGINE:
+            if device not in ('cpu', 'cuda'):
+                raise ValueError("device must be 'cpu' or 'cuda'")
+            _check_backend_choice('global_optimizers', PYDOCK_GLOBAL_OPTIMIZERS, global_optimizer)
+            if local_optimizer is None:
+                if global_optimizer != 'pso':
+                    raise ValueError('Local Optimization None is only supported with PSO.')
+            else:
+                _check_backend_choice('local_optimizers', PYDOCK_LOCAL_OPTIMIZERS, local_optimizer)
+        self._device = device
+        self._search_steps = search_steps
+        self._global_optimizer = global_optimizer
+        self._local_optimizer = local_optimizer
         self._flexible_residues = flexible_residues if engine in FLEXIBLE_ENGINES else ""
         
         # Validate and store CNN scoring mode (only for gnina)
@@ -525,9 +566,13 @@ class Docking:
                 sides = work / f"{name}_out_flex_res.pdbqt"
                 cmd = [self._docking_executable, "-m", "bfee_docking._pydock_worker",
                        "--receptor", str(receptor), "--ligand", str(ligand),
-                       "--out", str(poses), "--scoring", self._scoring,
+                       "--out", str(poses), f"--scoring={self._scoring}",
+                       f"--global_optimizer={self._global_optimizer}",
+                       "--search_steps", str(self._search_steps), "--device", self._device,
                        "--exhaustiveness", str(self._exhaustiveness), "--num_modes", str(self._num_modes),
                        "--energy_range", str(energy_range)]
+                if self._local_optimizer is not None:
+                    cmd.append(f"--local_optimizer={self._local_optimizer}")
                 for prefix, values in (("center", center), ("size", size)):
                     for axis, value in zip("xyz", values):
                         # Older argparse versions mistake negative exponents for options.
@@ -816,6 +861,12 @@ class Docking:
             
         return sorted(results, key=get_affinity_key)
     
+    def get_score_unit(self) -> str | None:
+        # Match PyDock's VINA_NAMES without loading the backend into Qt.
+        if self._engine == DEFAULT_ENGINE and self._scoring not in (*PYDOCK_SCORERS, 'default'):
+            return None
+        return 'kcal/mol'
+
     def get_last_docking_type(self) -> str | None:
         """
         Get the type of the last docking run.
@@ -1640,7 +1691,7 @@ class Docking:
             marker.unlink()
         return result_files
 
-    def open_results(self, ligand_index: int, pose_index: int) -> None:
+    def open_results(self, ligand_index: int, pose_index: int) -> subprocess.Popen:
         """
         Open docking results in PyMOL with orthoscopic view.
         
@@ -1709,26 +1760,17 @@ class Docking:
                     f"Valid range: [0, {num_poses - 1}] ({num_poses} poses available)"
                 )
         
-        # Determine which protein to load and build PyMOL command
-        # Check if flexible residue file has valid content (non-empty with ATOM/HETATM lines)
-        use_flexible_mode = pydock_flex
-        if not pydock_flex and docking_type == "flexible" and flex_res_output and flex_res_output.exists():
-            # Check if the flex residue file has valid ATOM/HETATM lines
-            try:
-                with open(flex_res_output, 'r') as f:
-                    content = f.read()
-                has_atoms = any(
-                    line.startswith(('ATOM', 'HETATM')) 
-                    for line in content.splitlines()
-                )
-                if has_atoms:
-                    use_flexible_mode = True
-                else:
-                    print(f"Note: Flexible residue file is empty or has no valid atoms. "
-                          f"Falling back to rigid docking visualization.")
-            except Exception as e:
-                print(f"Warning: Could not read flexible residue file: {e}. "
-                      f"Falling back to rigid docking visualization.")
+        if not pathlib.Path(receptor_path).is_file():
+            raise FileNotFoundError(f"Receptor PDBQT file not found: {receptor_path}")
+        use_flexible_mode = docking_type == 'flexible'
+        if use_flexible_mode:
+            if flex_res_output is None or not pathlib.Path(flex_res_output).is_file():
+                kind = 'PyDock flexible' if pydock_flex else 'Flexible residue'
+                raise FileNotFoundError(f"{kind} pose file not found: {flex_res_output}")
+            if not pydock_flex:
+                with open(flex_res_output, 'r') as flex:
+                    if not any(line.startswith(('ATOM', 'HETATM')) for line in flex):
+                        raise ValueError(f"Flexible residue pose file contains no atoms: {flex_res_output}")
         
         # The viewer reads asynchronously. Snapshot inputs per window so another run
         # can replace the originals without changing an already requested preview.
@@ -1739,8 +1781,6 @@ class Docking:
             sides = preview / 'flex_residues.pdb'
             shutil.copyfile(output_pdbqt, ligand)
             if pydock_flex:
-                if flex_res_output is None or not pathlib.Path(flex_res_output).is_file():
-                    raise FileNotFoundError(f"PyDock flexible pose file not found: {flex_res_output}")
                 pose_text = flexible_pose.export_pydock_pose(
                     self._docking_executable, flex_res_output, pose_index, receptor_path,
                 )
@@ -1754,14 +1794,14 @@ class Docking:
                 shutil.copyfile(receptor_path, receptor)
 
             # PyMOL loads positional files by basename. Paths are data, never PML.
-            command = ['pymol', str(receptor), str(ligand)]
+            command = ['pymol', receptor.name, ligand.name]
             display = ('set orthoscopic, on; set all_states, off; '
                        f'frame {pymol_state}; hide everything, bfee_ligand; show sticks, bfee_ligand; ')
             if use_flexible_mode:
-                command.append(str(sides))
+                command.append(sides.name)
                 display += 'show sticks, flex_residues; '
             print(f"Opening {output_pdbqt.name} in PyMOL, state {pymol_state}")
-            _launch_pymol([*command, '-d', display + 'zoom'], preview)
+            return _launch_pymol([*command, '-d', display + 'zoom'], preview)
         except BaseException:
             shutil.rmtree(preview, ignore_errors=True)
             raise
