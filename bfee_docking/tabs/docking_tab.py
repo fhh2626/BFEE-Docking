@@ -62,6 +62,7 @@ class DockingTab(QWidget):
         self._exhaustiveness_input = QLineEdit()
         self._exhaustiveness_input.setText("32")
         self._exhaustiveness_input.setMaximumWidth(80)
+        self._exhaustiveness_input.setToolTip('With BFEE-Docking Backend PSO, the particle count is 10 times this value.')
         row1_layout.addWidget(self._exhaustiveness_input)
         
         row1_layout.addWidget(QLabel("Number of Modes:"))

@@ -75,7 +75,9 @@ def main(argv=None):
         raise ValueError('Local Optimization None is only supported with PSO.')
     space = SearchSpace((args.center_x, args.center_y, args.center_z),
                         (args.size_x, args.size_y, args.size_z))
-    config = DockingConfig(scoring=args.scoring, exhaustiveness=args.exhaustiveness,
+    # Only the frontend's built-in PSO scales the particle count.
+    search_width = args.exhaustiveness * 10 if args.global_optimizer == 'pso' else args.exhaustiveness
+    config = DockingConfig(scoring=args.scoring, exhaustiveness=search_width,
                            num_modes=args.num_modes, energy_range=args.energy_range, search_steps=args.search_steps,
                            global_optimizer=args.global_optimizer, refine=refine,
                            # DockingConfig validates the name even if no local optimizer is constructed.
@@ -96,6 +98,8 @@ def main(argv=None):
     report.info("Scoring: %s | Global optimizer: %s | Local optimizer: %s | Search steps: %d",
                 config.scoring, config.global_optimizer, args.local_optimizer if refine else '(none)',
                 config.search_steps)
+    if config.global_optimizer == 'pso':
+        report.info('PSO particles: %d (Exhaustiveness: %d)', config.exhaustiveness, args.exhaustiveness)
     if receptor.skipped:
         report.info("Skipped non-rotatable residues: %s", ", ".join(receptor.skipped))
     loop_start = perf_counter()
