@@ -132,16 +132,15 @@ class PyDockBackendTests(unittest.TestCase):
     def test_engine_round_trips_restore_valid_scoring_and_optimizer_controls(self):
         tab = DockingTab(SimpleNamespace(_docking_worker=None))
         self.addCleanup(tab.close)
-        self.assertEqual(tab._global_optimizer_combo.currentText(), 'PSO')
-        self.assertEqual(tab._local_optimizer_combo.currentText(), 'None')
+        self.assertEqual(tab._global_optimizer_combo.currentText(), 'Monte Carlo')
+        self.assertEqual(tab._local_optimizer_combo.currentText(), 'BFGS')
+        self.assertEqual(tab._local_optimizer_combo.findText('None'), -1)
+        self.assertFalse(tab._local_optimizer_combo.isEnabled())
         self.assertEqual(tab._device_combo.currentData(), 'cpu')
         tab._device_combo.setCurrentText('GPU')
-        tab._local_optimizer_combo.setCurrentText('BFGS')
-        tab._global_optimizer_combo.setCurrentText('Monte Carlo')
-        self.assertEqual(tab._local_optimizer_combo.findData('none'), -1)
-        self.assertEqual(tab._local_optimizer_combo.currentText(), 'BFGS')
         tab._global_optimizer_combo.setCurrentText('PSO')
-        self.assertEqual(tab._local_optimizer_combo.currentText(), 'None')
+        self.assertEqual(tab._local_optimizer_combo.currentText(), 'BFGS')
+        self.assertTrue(tab._local_optimizer_combo.isEnabled())
         self.assertEqual(tab._exhaustiveness_input.text(), '640')
         self.assertEqual(tab._search_steps_input.text(), '3000')
         self.assertEqual(tab._sub_swarms_input.text(), '16')
@@ -151,7 +150,10 @@ class PyDockBackendTests(unittest.TestCase):
         tab._scoring_combo.setCurrentText('vinardo')
         self.assertEqual(tab._search_steps_input.text(), '37')
         self.assertEqual(tab._sub_swarms_input.text(), '3')
+        tab._local_optimizer_combo.setCurrentText('None')
         tab._global_optimizer_combo.setCurrentText('Monte Carlo')
+        self.assertEqual(tab._local_optimizer_combo.currentText(), 'BFGS')
+        self.assertEqual(tab._local_optimizer_combo.count(), 1)
         self.assertEqual(tab._exhaustiveness_input.text(), '32')
         self.assertEqual(tab._search_steps_input.text(), '24')
         self.assertFalse(tab._sub_swarms_input.isEnabled())
@@ -176,7 +178,7 @@ class PyDockBackendTests(unittest.TestCase):
                 self.assertEqual(tab._scoring_combo.currentText(), 'vinardo')
                 self.assertEqual(tab._exhaustiveness_input.text(), '32')
                 self.assertTrue(tab._global_optimizer_combo.isEnabled())
-                self.assertTrue(tab._local_optimizer_combo.isEnabled())
+                self.assertFalse(tab._local_optimizer_combo.isEnabled())
                 self.assertTrue(tab._search_steps_input.isEnabled())
                 self.assertTrue(tab._device_combo.isEnabled())
                 self.assertEqual(tab._device_combo.currentData(), 'cuda')
@@ -200,7 +202,7 @@ class PyDockBackendTests(unittest.TestCase):
 
     @unittest.skipUnless(importlib.util.find_spec('pydock') and importlib.util.find_spec('torch'),
                          'PyDock Torch is not installed')
-    def test_gui_start_passes_default_optimizers_to_real_worker(self):
+    def test_gui_start_passes_selected_pso_and_refinement_to_real_worker(self):
         window = SimpleNamespace(_output_directory=self.output, _protein_parser=Mock(), _docking_worker=None,
                                  _ligand_pdbqt_files=[self.ligand], _ligand_smiles_list=['C'], _results_tab=Mock(),
                                  _show_warning=Mock())
@@ -208,6 +210,7 @@ class PyDockBackendTests(unittest.TestCase):
         window._protein_parser.get_generated_docking_range.return_value = [[3, 0, 0], [6, 6, 6]]
         tab = DockingTab(window)
         self.addCleanup(tab.close)
+        tab._global_optimizer_combo.setCurrentText('PSO')
         for field in (tab._search_steps_input, tab._sub_swarms_input):
             old_value = field.text()
             field.clear()
@@ -225,7 +228,7 @@ class PyDockBackendTests(unittest.TestCase):
         self.assertTrue(result['success'], result)
         from joblib import cpu_count
         self.assertIn(f'Compute device: CPU | Torch threads: {cpu_count(only_physical_cores=True)}', result['stdout'])
-        self.assertIn('Scoring: vinardo | Global optimizer: pso | Local optimizer: (none) | Search steps: 7', result['stdout'])
+        self.assertIn('Scoring: vinardo | Global optimizer: pso | Local optimizer: bfgs | Search steps: 7', result['stdout'])
         self.assertIn('PSO sub-swarms: 2 requested', result['stdout'])
         results_tab = ResultsTab(SimpleNamespace(_docking_instance=window._docking_worker.docking_instance))
         self.addCleanup(results_tab.close)
@@ -280,11 +283,13 @@ class PyDockBackendTests(unittest.TestCase):
               patch('bfee_docking.docking.subprocess.run', side_effect=run_worker)):
             tab = DockingTab(window)
             self.addCleanup(tab.close)
-            self.assertIsNone(tab._local_optimizer_combo.currentData())
-            for name in ('Monte Carlo', 'PSO'):
-                tab._global_optimizer_combo.setCurrentText(name)
-                self.assertGreaterEqual(tab._local_optimizer_combo.findData('None'), 0)
-                self.assertGreaterEqual(tab._local_optimizer_combo.findText('None (plugin)'), 0)
+            self.assertEqual(tab._local_optimizer_combo.currentData(), 'bfgs')
+            self.assertEqual(tab._local_optimizer_combo.findText('None (plugin)'), -1)
+            tab._global_optimizer_combo.setCurrentText('PSO')
+            self.assertGreaterEqual(tab._local_optimizer_combo.findData('None'), 0)
+            self.assertGreaterEqual(tab._local_optimizer_combo.findText('None (plugin)'), 0)
+            # This optimizer's entry point also exists only in the mocked process.
+            tab._global_capabilities['-plugin'] = tab._global_capabilities['pso']
             # This test registers its plugin only in-process; the probe normally runs in another interpreter.
             tab._gradient_cache['-plugin'] = scorers.scoring_supports_gradients('-plugin')
             tab._scoring_combo.setCurrentText('-plugin')
@@ -350,7 +355,7 @@ class PyDockBackendTests(unittest.TestCase):
             self.wait_for_probes(tab)
         self.assertTrue(tab._gradient_cache['slow'])
         self.assertNotIn('fast', tab._gradient_cache)
-        self.assertTrue(tab._local_optimizer_combo.isEnabled())
+        self.assertFalse(tab._local_optimizer_combo.isEnabled())  # Monte Carlo stays bound to BFGS.
         self.assertFalse(tab._start_docking_btn.isEnabled())
         tab._on_local_worker_stopped()
         self.assertTrue(tab._start_docking_btn.isEnabled())
@@ -374,6 +379,59 @@ class PyDockBackendTests(unittest.TestCase):
         self.assertTrue(tab._exhaustiveness_input.isEnabled())
         self.assertFalse(tab._search_steps_input.isEnabled())
         self.assertFalse(tab._sub_swarms_input.isEnabled())
+
+    def test_pso_keeps_search_budget_and_restores_only_automatic_local_fallback(self):
+        tab = self.make_probe_tab('gradless')
+        tab._gradient_cache['gradless'] = False
+        tab._global_optimizer_combo.setCurrentText('PSO')
+        tab._search_steps_input.setText('73')
+        tab._exhaustiveness_input.setText('51')
+        tab._sub_swarms_input.setText('3')
+        for chosen in ('BFGS', 'None'):
+            with self.subTest(chosen=chosen):
+                tab._local_optimizer_combo.setCurrentText(chosen)
+                tab._scoring_combo.setCurrentText('gradless')
+                self.assertEqual(tab._global_optimizer_combo.currentData(), 'pso')
+                self.assertEqual(tab._local_optimizer_combo.currentText(), 'None')
+                self.assertFalse(tab._local_optimizer_combo.isEnabled())
+                tab._scoring_combo.setCurrentText('vina')
+                self.assertEqual(tab._local_optimizer_combo.currentText(), chosen)
+                self.assertEqual(tab._search_steps_input.text(), '73')
+                self.assertEqual(tab._exhaustiveness_input.text(), '51')
+                self.assertEqual(tab._sub_swarms_input.text(), '3')
+
+    def test_switching_global_during_gradient_fallback_preserves_local_preference(self):
+        from bfee_docking.optimizer_policy import GlobalCapabilities
+
+        tab = self.make_probe_tab('gradless')
+        tab._global_capabilities['independent'] = GlobalCapabilities(False)
+        tab._global_optimizer_combo.addItem('Independent', 'independent')
+        tab._gradient_cache['gradless'] = False
+        for preferred in ('BFGS', 'None'):
+            with self.subTest(preferred=preferred):
+                tab._global_optimizer_combo.setCurrentText('PSO')
+                tab._local_optimizer_combo.setCurrentText(preferred)
+                tab._scoring_combo.setCurrentText('gradless')
+                tab._global_optimizer_combo.setCurrentText('Independent')
+                self.assertEqual(tab._local_optimizer_combo.currentText(), 'None')
+                tab._scoring_combo.setCurrentText('vina')
+                self.assertEqual(tab._global_optimizer_combo.currentData(), 'independent')
+                self.assertEqual(tab._local_optimizer_combo.currentText(), preferred)
+
+    def test_switching_during_optimizer_probe_does_not_save_temporary_none(self):
+        tab = self.make_probe_tab('gradless')
+        tab._gradient_cache['gradless'] = False
+        tab._global_optimizer_combo.addItem('Slow', 'slow')
+        tab._scoring_combo.setCurrentText('gradless')
+        with patch('bfee_docking.tabs.docking_tab._OPTIMIZER_PROBE_SCRIPT', 'import time; time.sleep(60)'):
+            tab._global_optimizer_combo.setCurrentText('Slow')
+        self.assertFalse(tab._start_docking_btn.isEnabled())
+        tab._scoring_combo.setCurrentText('vina')
+        self.assertFalse(tab._start_docking_btn.isEnabled())
+        tab._global_optimizer_combo.setCurrentText('PSO')
+        self.wait_for_probes(tab)
+        self.assertTrue(tab._start_docking_btn.isEnabled())
+        self.assertEqual(tab._local_optimizer_combo.currentData(), 'bfgs')
 
     def test_live_probe_timeout_and_failed_start_allow_retry(self):
         tab = self.make_probe_tab('probe')
@@ -441,7 +499,9 @@ class PyDockBackendTests(unittest.TestCase):
         meta.mkdir(parents=True)
         (meta / 'METADATA').write_text('Metadata-Version: 2.1\nName: probe-demo\nVersion: 1.0\n')
         (meta / 'entry_points.txt').write_text(
-            '[pydock.scorers]\ngradless = probe_demo:factory\n-rank = probe_demo:rank\nbroken = broken_probe:factory\n')
+            '[pydock.scorers]\ngradless = probe_demo:factory\n-rank = probe_demo:rank\nbroken = broken_probe:factory\n'
+            '[pydock.global_optimizers]\nindependent = probe_demo:Independent\n'
+            'requires-gradients = probe_demo:GradientSearch\n')
         (site / 'broken_probe.py').write_text(
             'import atexit, sys\natexit.register(lambda: print("cleanup noise", file=sys.stderr))\n'
             'raise RuntimeError("<b>capacité 检查</b>" + "X" * 1000)\n', encoding='utf-8')
@@ -455,7 +515,16 @@ class PyDockBackendTests(unittest.TestCase):
             '    def forward(self, batch): return batch.coords.detach().square().sum((-1, -2))\n'
             'def factory(system): return Score()\nfactory.supports_gradients = False\n'
             'class Rank(Score):\n    def forward(self, batch): return batch.coords.new_full((len(batch.coords),), 17.25)\n'
-            'def rank(system): return Rank()\nrank.supports_gradients = False\n')
+            'def rank(system): return Rank()\nrank.supports_gradients = False\n'
+            'from pydock.optimization.base import GlobalOptimizer\n'
+            'class Independent(GlobalOptimizer):\n'
+            '    uses_local_optimizer = False\n'
+            '    def search(self, objective, context, *, local_optimizer):\n'
+            '        assert local_optimizer is None\n'
+            '        return context.kinematics.initial()\n'
+            'class GradientSearch(Independent):\n'
+            '    requires_gradients = True\n'
+            '    allowed_local_optimizers = ()\n')
         window = SimpleNamespace(_output_directory=self.output, _protein_parser=Mock(), _docking_worker=None,
                                  _ligand_pdbqt_files=[self.ligand], _ligand_smiles_list=['C'], _results_tab=Mock())
         window._protein_parser.get_generated_pdbqt_path.return_value = self.receptor
@@ -524,9 +593,43 @@ class PyDockBackendTests(unittest.TestCase):
             self.assertIn('<b>capacité 检查</b>', tab._gradient_note.text())
             self.assertEqual(tab._gradient_note.textFormat(), Qt.PlainText)
             tab._scoring_combo.setCurrentText('vinardo')
-            self.assertTrue(tab._local_optimizer_combo.isEnabled())
+            self.assertFalse(tab._local_optimizer_combo.isEnabled())
             self.assertEqual(tab._global_optimizer_combo.currentData(), 'monte_carlo')
             self.assertEqual(tab._local_optimizer_combo.currentData(), 'bfgs')
+
+            # A plugin can reject gradient-free scoring even without local refinement.
+            tab._global_optimizer_combo.setCurrentText('requires-gradients (plugin)')
+            self.assertFalse(tab._start_docking_btn.isEnabled())
+            self.wait_for_probes(tab)
+            self.assertIsNone(tab._local_optimizer_combo.currentData())
+            tab._scoring_combo.setCurrentText('gradless')
+            self.assertEqual(tab._global_optimizer_combo.currentData(), 'pso')
+            index = tab._global_optimizer_combo.findData('requires-gradients')
+            self.assertFalse(tab._global_optimizer_combo.model().item(index).isEnabled())
+
+            # Selecting a compatible plugin while in fallback supersedes the saved choice.
+            tab._global_optimizer_combo.setCurrentText('independent (plugin)')
+            self.wait_for_probes(tab)
+            self.assertEqual(tab._global_optimizer_combo.currentData(), 'independent')
+            self.assertIsNone(tab._local_optimizer_combo.currentData())
+            with patch('bfee_docking.tabs.docking_tab.DockingWorker.start'):
+                tab._start_docking_btn.click()
+            result, = window._docking_worker.docking_instance.run_docking()
+            self.assertTrue(result['success'], result)
+            self.assertIn('Global optimizer: independent | Local optimizer: (none)', result['stdout'])
+            tab._on_local_worker_stopped()
+            tab._scoring_combo.setCurrentText('vina')
+            self.assertEqual(tab._global_optimizer_combo.currentData(), 'independent')
+            self.assertIsNone(tab._local_optimizer_combo.currentData())
+            tab._local_optimizer_combo.setCurrentText('BFGS')
+            tab._search_steps_input.setText('57')
+            tab._scoring_combo.setCurrentText('gradless')
+            self.assertEqual(tab._global_optimizer_combo.currentData(), 'independent')
+            self.assertIsNone(tab._local_optimizer_combo.currentData())
+            tab._scoring_combo.setCurrentText('vina')
+            self.assertEqual(tab._global_optimizer_combo.currentData(), 'independent')
+            self.assertEqual(tab._local_optimizer_combo.currentData(), 'bfgs')
+            self.assertEqual(tab._search_steps_input.text(), '57')
 
     def test_duplicate_plugins_are_excluded_with_an_explanation(self):
         def metadata(*, group):

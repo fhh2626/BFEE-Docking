@@ -26,6 +26,7 @@ import rdkit.ML.Cluster.Butina
 
 from . import flexible_pose, pydock_server, third_party_tools
 from ._pydock_server_run import worker_args
+from .optimizer_policy import GUI_GLOBAL_CAPABILITIES
 from .pymol_viewer import launch_pymol as _launch_pymol
 
 DEFAULT_ENGINE = "pydock"
@@ -136,7 +137,8 @@ class Docking:
             cnn_scoring: CNN scoring mode for gnina ('none', 'rescore', 'refinement', 'all').
                         Default is 'rescore'. Only used when engine is 'gnina'.
             global_optimizer, local_optimizer: PyDock optimizer identifiers. Direct API calls
-                retain the Monte Carlo/BFGS defaults. Pass None to skip refinement with PSO.
+                retain the Monte Carlo/BFGS defaults. Pass None to skip final refinement
+                with a global optimizer that does not use a local optimizer during search.
             search_steps: Number of global search rounds (PyDock only, default: 24).
             device: 'cpu' or 'cuda' for PyDock. 'cuda' uses the compatible GPU with the most total memory.
             niches: Requested sub-swarms for PyDock PSO. None preserves the backend default.
@@ -198,8 +200,9 @@ class Docking:
                 raise ValueError("device must be 'cpu' or 'cuda'")
             _check_backend_choice('global_optimizers', PYDOCK_GLOBAL_OPTIMIZERS, global_optimizer)
             if local_optimizer is None:
-                if global_optimizer != 'pso':
-                    raise ValueError('Local Optimization None is only supported with PSO.')
+                caps = GUI_GLOBAL_CAPABILITIES.get(global_optimizer)
+                if caps is not None and caps.uses_local_optimizer:
+                    raise ValueError(f'Global optimizer {global_optimizer!r} requires a local optimizer.')
             else:
                 _check_backend_choice('local_optimizers', PYDOCK_LOCAL_OPTIMIZERS, local_optimizer)
         if niches is not None:

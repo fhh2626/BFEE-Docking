@@ -10,6 +10,7 @@ import sys
 from time import perf_counter
 
 from .flexible_pose import validate_named_models
+from .optimizer_policy import GUI_GLOBAL_CAPABILITIES, build_global
 
 
 def _configure_device(torch, choice):
@@ -76,11 +77,20 @@ def main(argv=None):
     device, device_description = _configure_device(torch, args.device)
     print(f'Compute device: {device_description}', flush=True)
     refine = args.local_optimizer is not None
-    if not refine and args.global_optimizer != 'pso':
-        raise ValueError('Local Optimization None is only supported with PSO.')
     space = SearchSpace((args.center_x, args.center_y, args.center_z),
                         (args.size_x, args.size_y, args.size_z))
     global_optimizer = args.global_optimizer
+    capabilities = GUI_GLOBAL_CAPABILITIES.get(global_optimizer)
+    if capabilities is None:
+        global_optimizer, capabilities = build_global(global_optimizer)
+        if capabilities.requires_gradients:
+            from pydock.scoring import scoring_supports_gradients
+            if not scoring_supports_gradients(args.scoring):
+                raise ValueError(f'Global optimizer {args.global_optimizer!r} requires coordinate gradients.')
+        if refine and args.local_optimizer not in capabilities.local_choices(True, (args.local_optimizer,)):
+            raise ValueError(f'Global optimizer {args.global_optimizer!r} cannot use {args.local_optimizer!r}.')
+    if not refine and capabilities.uses_local_optimizer:
+        raise ValueError(f'Global optimizer {args.global_optimizer!r} requires a local optimizer.')
     if args.niches is not None:
         from pydock.search.pso import PSOOptimizer
 

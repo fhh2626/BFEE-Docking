@@ -358,6 +358,7 @@ class ResultsTabTests(unittest.TestCase):
         parser.set_custom_docking_range([3, 0, 0], [6, 6, 6])
         parser._generated_pdbqt_file = receptor
         self.window._protein_parser = parser
+        tab._global_optimizer_combo.setCurrentText('PSO')
         tab._exhaustiveness_input.setText('32')
         tab._search_steps_input.setText('4')
         tab._sub_swarms_input.setText('2')
@@ -372,7 +373,7 @@ class ResultsTabTests(unittest.TestCase):
         generated, = (self.output / 'result').glob('pydock_job-*')
         returned = generated.rename(self.output / "copied job '&")
         config = json.loads((returned / 'docking_config.json').read_text())
-        self.assertEqual((config['global_optimizer'], config['local_optimizer'], config['niches']), ('pso', None, 2))
+        self.assertEqual((config['global_optimizer'], config['local_optimizer'], config['niches']), ('pso', 'bfgs', 2))
         self.assertEqual(config['docking_range'], [[3, 0, 0], [6, 6, 6]])
         self.assertEqual((config['scoring'], config['rescoring']), ('vina', 'vinardo'))
         command = [shell, (returned / 'run_pydock.sh').as_posix()]

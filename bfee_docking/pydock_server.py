@@ -23,7 +23,7 @@ def generate(job):
         worker = root / 'bfee_job'
         worker.mkdir()
         (worker / '__init__.py').touch()
-        for filename in ('_pydock_server_run.py', '_pydock_worker.py', 'flexible_pose.py'):
+        for filename in ('_pydock_server_run.py', '_pydock_worker.py', 'flexible_pose.py', 'optimizer_policy.py'):
             shutil.copyfile(Path(__file__).with_name(filename), worker / filename)
         config = dict(engine='pydock', job_id=uuid4().hex, receptor_sha256=digest(receptor),
                       **job._pydock_settings(*job._docking_range, job._energy_range))
