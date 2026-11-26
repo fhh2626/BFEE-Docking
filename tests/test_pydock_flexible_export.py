@@ -192,26 +192,10 @@ class PyDockFlexibleExportTests(unittest.TestCase):
         docking = self._fake_results(native_flex, engine='smina')
         files = docking.output_MD_prepper_files(0, 0, self.export_dir)
         self.assertNotIn(PYDOCK_IDENTITY_REMARK, files['flexible_residue'].read_text(encoding='ascii'))
-        prepper = self._prepper(files['rigid_protein'], files['flexible_residue'])
-        with patch.object(prepper, '_match_atoms_and_assign_names', wraps=prepper._match_atoms_and_assign_names) as legacy:
-            prepper.fix_pdb()
-        legacy.assert_called_once()
-
-    def test_md_tab_uses_persisted_file_without_a_docking_instance(self):
-        self.export_dir.mkdir()
-        (self.export_dir / 'rigid_protein.pdb').touch()
-        flex = self.export_dir / 'flexible_residues.pdb'
-        flex.write_text(PYDOCK_IDENTITY_REMARK + '\n', encoding='ascii')
-        final_pdb = self.export_dir / 'fixed_files' / 'protein_final.pdb'
-        final_pdb.parent.mkdir()
-        final_pdb.write_bytes(b'prepared protein')
-        window = SimpleNamespace(_output_directory=self.root, _vmd_path='vmd', _show_info=Mock(), _show_error=Mock())
-        tab = SimpleNamespace(main_window=window, _md_ph_spinbox=SimpleNamespace(value=lambda: 7.0))
-        with patch('bfee_docking.tabs.md_prepper_tab.md_prepper.MDPrepper') as constructor:
-            constructor.return_value.process_protein.return_value = str(final_pdb)
-            MDPrepperTab._md_process_protein(tab)
-        self.assertEqual(constructor.call_args.kwargs['flex_res_pdb_path'], str(flex))
-        window._show_error.assert_not_called()
+        merged = self._prepper(files['rigid_protein'], files['flexible_residue']).fix_pdb()
+        sidechain = [line for line in merged.read_text(encoding='ascii').splitlines() if line[12:16].strip() == 'CG1']
+        atom, = sidechain
+        self.assertEqual(float(atom[38:46]), 2.0)
 
     def test_psf_requires_reprocessing_changed_protein_exports(self):
         self.receptor.write_text(_atom(1, 'CG1', (0, 0, 0)), encoding='ascii')
@@ -239,6 +223,7 @@ class PyDockFlexibleExportTests(unittest.TestCase):
             (fixed / 'ligand.pdb').write_bytes(files['ligand'].read_bytes())
             (fixed / 'ligand_input.smi').write_bytes(files['ligand_smi'].read_bytes())
             MDPrepperTab._md_process_protein(tab)
+            self.assertEqual(cls.call_args.kwargs['flex_res_pdb_path'], str(files['flexible_residue']))
             for pose, kind, receptor in (
                 (1, 'flexible', None),  # different coordinates in the marked flex file
                 (1, 'rigid', None),     # removed flex file

@@ -42,7 +42,7 @@ GUI_GLOBAL_CAPABILITIES = {
     'monte_carlo': GlobalCapabilities(True, allowed_local_optimizers=('bfgs',)),
     'pso': GlobalCapabilities(False),
 }
-DEFAULT_GLOBAL = 'monte_carlo'
+DEFAULT_GLOBAL = 'pso'
 FALLBACK_GLOBAL = 'pso'
 
 

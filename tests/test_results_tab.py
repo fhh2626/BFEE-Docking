@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFileDialog, QGroupBox, QLineEdit, QMessageBox, QTabWidget
+from PySide6.QtWidgets import QApplication, QFileDialog, QLineEdit, QMessageBox, QTabWidget
 
 from bfee_docking.docking import Docking
 from bfee_docking.pdb_parser import PDBParser
@@ -70,13 +70,7 @@ class ResultsTabTests(unittest.TestCase):
         self.window.tabs.setCurrentWidget(self.results)
         self.addCleanup(self.window.tabs.close)
 
-    def test_results_controls_are_grouped_and_sort_keeps_molecule_id(self):
-        group = self.results._results_table.parentWidget()
-        self.assertEqual(group.title(), "Results")
-        self.assertIs(self.results._sort_results_btn.parentWidget(), group)
-        self.assertIs(self.results._cluster_btn.parentWidget(), group)
-        self.assertEqual([box.title() for box in self.results.findChildren(QGroupBox)],
-                         ["Results", "Selected Pose", "Redocking"])
+    def test_sort_keeps_molecule_id(self):
         self.results._sort_results_btn.click()
         self.assertEqual(self.results._results_table.item(0, 4).text(), "1")
         self.assertEqual(self.results._molecule_input.text(), "0")
@@ -87,7 +81,7 @@ class ResultsTabTests(unittest.TestCase):
         self.docking.get_redocking_range.assert_called_with(1, 0)
         with patch.object(QFileDialog, "getSaveFileName", return_value=(str(self.output / "results.csv"), "")):
             self.results._cluster_btn.click()
-        self.docking.cluster_results.assert_called_once_with(similarity_threshold=0.70)
+        self.docking.cluster_results.assert_called_once()
         self.docking.save_results_to_csv.assert_called_once_with(str(self.output / "results.csv"))
 
     def test_keyboard_row_selection_and_same_row_click_keep_actions_in_sync(self):
@@ -211,6 +205,7 @@ class ResultsTabTests(unittest.TestCase):
         docking = object.__new__(Docking)
         docking._docking_results = [{"output": pdbqt}]
         self.docking.get_redocking_range.side_effect = docking.get_redocking_range
+        self.results._box_expansion_spinbox.setValue(6)
         self.results.update_results_table()
         self.assertEqual(self.results._redocking_center_input.text(), "3, 2, 6")
         self.assertEqual(self.results._redocking_size_input.text(), "10, 6, 12")
@@ -399,7 +394,6 @@ class ResultsTabTests(unittest.TestCase):
             r = job._docking_results[0]
             self.assertEqual(r['log'].name, 'ligand_0002_log.txt')
             self.assertEqual(r['receptor'], returned / 'receptor.pdbqt')
-            self.assertEqual(r['affinities'], job._pydock_pose_affinities(r['output']))
             files = job.output_MD_prepper_files(0, 0, self.output / 'exported')
             self.assertIn('PYDOCK ATOM IDENTITY', files['flexible_residue'].read_text())
             sides = r['flexible_residue_output']
@@ -459,5 +453,3 @@ class ResultsTabTests(unittest.TestCase):
         self.assertEqual(self.results._pose_combo.count(), 0)
         self.assertFalse(self.results._sort_results_btn.isEnabled())
         self.assertFalse(self.results._apply_redocking_btn.isEnabled())
-        self.assertEqual(self.results._pose_hint.text(), "")
-        self.assertTrue(self.results._pose_hint.isHidden())

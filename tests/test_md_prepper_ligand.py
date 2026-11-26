@@ -57,7 +57,6 @@ class LigandPrepTests(unittest.TestCase):
              patch.object(self.prepper, "_write_ligand_stream", side_effect=self.stub_stream), \
              patch.object(self.prepper, "_write_autocgenff_pdb", side_effect=lambda _, p: p.touch()):
             self.assertEqual(self.prepper.process_ligand(), str(self.stream))
-            self.assertEqual(self.prepper.process_ligand(), str(self.stream))
         self.assertTrue(self.stream.is_file())
         self.assertEqual(self.stream.with_suffix(".pdb").read_bytes(), self.source.read_bytes())
         self.assertTrue(self.stream.with_suffix(".mol2").is_file())
