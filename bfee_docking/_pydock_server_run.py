@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Standard-library runner bundled with portable BFEE jobs (no GUI imports)."""
+
+import csv
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+FORMAT = 'bfee-pydock-2'
+
+
+def digest(path):
+    checksum = hashlib.sha256()  # The standalone backend also supports Python 3.10.
+    with path.open('rb') as stream:
+        for block in iter(lambda: stream.read(1 << 20), b''):
+            checksum.update(block)
+    return checksum.hexdigest()
+
+
+def read_index(root):
+    with (root / 'index.csv').open(encoding='utf-8', newline='') as stream:
+        rows = list(csv.DictReader(stream))
+    seen = set()
+    for row in rows:
+        name = row['Filename']
+        if not re.fullmatch(r'ligand_[0-9]{4,}\.pdbqt', name) or name in seen:
+            raise ValueError('Invalid or duplicate ligand identifier in index.csv.')
+        seen.add(name)
+    return rows
+
+
+def worker_args(cfg, receptor, ligand, poses, sides):
+    args = ['--receptor', str(receptor), '--ligand', str(ligand), '--out', str(poses),
+            f"--scoring={cfg['scoring']}", f"--global_optimizer={cfg['global_optimizer']}"]
+    for key in ('search_steps', 'device', 'exhaustiveness', 'num_modes', 'energy_range'):
+        args.extend((f'--{key}', str(cfg[key])))
+    if cfg['local_optimizer'] is not None:
+        args.append(f"--local_optimizer={cfg['local_optimizer']}")
+    if cfg['niches'] is not None:
+        args.extend(('--niches', str(cfg['niches'])))
+    for prefix, values in zip(('center', 'size'), cfg['docking_range'], strict=True):
+        args.extend(f'--{prefix}_{axis}={value}' for axis, value in zip('xyz', values, strict=True))
+    if cfg['flexible_residues']:
+        args.extend(('--flexres', cfg['flexible_residues'], '--out_flex', str(sides)))
+    return args
+
+
+def receipt(package, name, poses, sides):
+    return dict(package=package, ligand=name, poses=digest(poses), sides=digest(sides) if sides else None)
+
+
+def run(root):
+    cfg_path = root / 'docking_config.json'
+    cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+    if cfg.get('format') != FORMAT or cfg.get('engine') != 'pydock':
+        raise ValueError('Not a supported BFEE-Docking-Backend server package.')
+    rows = read_index(root)
+    package = [digest(cfg_path), digest(root / 'index.csv')]
+    receptor = root / 'receptor.pdbqt'
+    if digest(receptor) != cfg['receptor_sha256']:
+        raise ValueError('The packaged receptor has changed.')
+    results = root / 'results'
+    if results.exists():
+        raise ValueError('Move the existing results directory before rerunning this job.')
+    results.mkdir()
+    failed = False
+    for row in rows:
+        name = row['Filename']
+        stem = Path(name).stem
+        ligand = root / 'ligands' / name
+        poses = results / f'{stem}_out.pdbqt'
+        sides = results / f'{stem}_out_flex_res.pdbqt' if cfg['flexible_residues'] else None
+        log = results / f'{stem}_log.txt'
+        print(f'Processing {name}', flush=True)
+        try:
+            if digest(ligand) != row['SHA256']:
+                raise ValueError(f'The packaged ligand {name} has changed.')
+            with log.open('wb') as stream:
+                subprocess.run([sys.executable, '-m', 'bfee_job._pydock_worker',
+                                *worker_args(cfg, receptor, ligand, poses, sides)], cwd=root,
+                               env={**os.environ, 'PYTHONIOENCODING': 'utf-8'}, stdout=stream,
+                               stderr=subprocess.STDOUT, check=True)
+            done = results / f'{stem}.done'
+            temp = done.with_suffix('.tmp')
+            temp.write_text(json.dumps(receipt(package, name, poses, sides)), encoding='utf-8')
+            temp.replace(done)
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            print(f'{name}: {exc}. See {log.name}', file=sys.stderr)
+            failed = True
+    return int(failed)
+
+
+if __name__ == '__main__':
+    sys.exit(run(Path.cwd()))

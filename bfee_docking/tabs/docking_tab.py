@@ -1,3 +1,5 @@
+import csv
+import importlib.util
 import json
 import pathlib
 import sys
@@ -10,6 +12,9 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import QCoreApplication, QLocale, QProcess, QProcessEnvironment, QSignalBlocker, QThread, QTimer, Qt, Signal
 
 from .. import docking
+
+_SERVER_ONLY = frozenset(('DSDP', 'gnina'))
+_SERVER_CAPABLE = _SERVER_ONLY | {docking.DEFAULT_ENGINE}
 
 # Defaults are keyed by (engine, global optimizer). Each key change resets the search inputs.
 _DEFAULT_SEARCH_PROFILE = (32, docking.DEFAULT_SEARCH_STEPS, 16)
@@ -243,8 +248,12 @@ class DockingTab(QWidget):
         self._start_docking_btn = QPushButton("Start Docking")
         self._start_docking_btn.clicked.connect(self.start_docking)
         button_layout.addWidget(self._start_docking_btn)
-        
-        self._load_results_btn = QPushButton("Load Results (from server)")
+
+        self._generate_server_inputs_btn = QPushButton("Generate Server Inputs")
+        self._generate_server_inputs_btn.clicked.connect(self.generate_server_inputs)
+        button_layout.addWidget(self._generate_server_inputs_btn)
+
+        self._load_results_btn = QPushButton("Import Server Results")
         self._load_results_btn.clicked.connect(self.load_results)
         button_layout.addWidget(self._load_results_btn)
         
@@ -389,7 +398,14 @@ class DockingTab(QWidget):
         self._gradient_note.setVisible(bool(note))
         self._scorer_ready = supported is not None
         self._update_search_profile()
-        self._start_docking_btn.setEnabled(self._scorer_ready and self.main_window._docking_worker is None)
+        self._update_action_buttons()
+
+    def _update_action_buttons(self):
+        idle = self.main_window._docking_worker is None
+        engine = self._engine_combo.currentData()
+        self._start_docking_btn.setEnabled(idle and engine not in _SERVER_ONLY and self._scorer_ready)
+        self._generate_server_inputs_btn.setEnabled(idle and engine in _SERVER_CAPABLE and self._scorer_ready)
+        self._load_results_btn.setEnabled(idle and engine in _SERVER_CAPABLE)
 
     def _on_engine_changed(self):
         """Handle engine selection changes."""
@@ -409,19 +425,13 @@ class DockingTab(QWidget):
         self._refresh_scorer()
         
         # Disable Energy Range for DSDP and gnina
-        if engine_name in ["DSDP", "gnina"]:
+        if engine_name in _SERVER_ONLY:
             self._energy_range_input.setEnabled(False)
         else:
             self._energy_range_input.setEnabled(True)
         
         self._flexible_residues_input.setEnabled(engine_name in docking.FLEXIBLE_ENGINES)
             
-        # Only enable "Load Results (No Run)" button when engine is DSDP or gnina
-        if engine_name in ["DSDP", "gnina"]:
-            self._load_results_btn.setEnabled(self.main_window._docking_worker is None)
-        else:
-            self._load_results_btn.setEnabled(False)
-        
         # CNN mode is only available for gnina
         self._cnn_mode_combo.setEnabled(engine_name == 'gnina')
         self._cnn_mode_label.setEnabled(engine_name == 'gnina')
@@ -436,8 +446,18 @@ class DockingTab(QWidget):
         self._flexible_residues_input.setToolTip("")
 
     def start_docking(self):
-        """Start the molecular docking process."""
-        if not self._scorer_ready or self.main_window._docking_worker is not None:
+        """Start a local docking run."""
+        self._prepare_job(for_server=False)
+
+    def generate_server_inputs(self):
+        """Write a server job package without starting a local worker."""
+        self._prepare_job(for_server=True)
+
+    def _prepare_job(self, *, for_server):
+        engine = self._engine_combo.currentData()
+        if self.main_window._docking_worker is not None or not self._scorer_ready:
+            return
+        if (for_server and engine not in _SERVER_CAPABLE) or (not for_server and engine in _SERVER_ONLY):
             return
         try:
             # Validate output directory
@@ -479,7 +499,6 @@ class DockingTab(QWidget):
                 return
             
             scoring = self._scoring_combo.currentText()
-            engine = self._engine_combo.currentData()
             optimizer = self._global_optimizer_combo.currentData() if engine == docking.DEFAULT_ENGINE else None
             fields = [('Exhaustiveness', self._exhaustiveness_input)]
             if engine == docking.DEFAULT_ENGINE:
@@ -500,6 +519,8 @@ class DockingTab(QWidget):
                                       local_optimizer=self._local_optimizer_combo.currentData(),
                                       search_steps=int(self._search_steps_input.text()),
                                       device=self._device_combo.currentData())
+                if for_server:
+                    backend_params['server_job'] = True
                 if optimizer == 'pso':
                     backend_params['niches'] = int(self._sub_swarms_input.text())
 
@@ -561,6 +582,18 @@ class DockingTab(QWidget):
                 print(f"  CNN mode: {cnn_scoring}")
             print(f"  Output: {result_dir}")
             
+            if engine == docking.DEFAULT_ENGINE and for_server:
+                job_path = candidate.generate_pydock_job_package()
+                self.main_window._show_info(
+                    'BFEE-Docking-Backend Job Generated',
+                    f'Copy this entire folder to the server:\n{job_path}\n\n'
+                    'Activate a Python environment with BFEE-Docking-Backend, PyTorch, joblib and any selected plugins. '
+                    'For GPU jobs, use a CUDA-enabled PyTorch build.\n'
+                    'Run sh run_pydock.sh inside the folder. When finished, copy the folder back, '
+                    f"click '{self._load_results_btn.text()}' and select it.",
+                )
+                return
+
             # Special handling for DSDP engine
             if engine == "DSDP":
                 job_path = candidate.generate_dsdp_job_package()
@@ -570,7 +603,7 @@ class DockingTab(QWidget):
                     "1. Copy this folder to your Linux machine.\n"
                     "2. Run 'sh run_dsdp.sh' inside the folder.\n"
                     "3. When finished, copy the folder back to Windows.\n"
-                    "4. Use the 'Load Results' button in this tab to load the results."
+                    f"4. Click '{self._load_results_btn.text()}' and select the copied folder."
                 )
                 return
 
@@ -583,7 +616,7 @@ class DockingTab(QWidget):
                     "1. Copy this folder to your Linux machine.\n"
                     "2. Run 'sh run_gnina.sh' inside the folder.\n"
                     "3. When finished, copy the folder back to Windows.\n"
-                    "4. Use the 'Load Results' button in this tab to load the results."
+                    f"4. Click '{self._load_results_btn.text()}' and select the copied folder."
                 )
                 return
 
@@ -602,8 +635,7 @@ class DockingTab(QWidget):
             worker.finished.connect(worker.deleteLater)
             self.main_window._docking_worker = worker
             self.main_window._docking_instance = candidate
-            self._start_docking_btn.setEnabled(False)
-            self._load_results_btn.setEnabled(False)
+            self._update_action_buttons()
             self.main_window._results_tab.update_results_table()
             print("\nStarting docking process...")
             worker.start()
@@ -621,8 +653,7 @@ class DockingTab(QWidget):
     
     def _on_local_worker_stopped(self):
         self.main_window._docking_worker = None
-        self._start_docking_btn.setEnabled(self._scorer_ready)
-        self._load_results_btn.setEnabled(self._engine_combo.currentData() in ("DSDP", "gnina"))
+        self._update_action_buttons()
 
     def _on_docking_finished(self, results, result_dir=None):
         """Handle docking completion or a successful server import."""
@@ -680,14 +711,14 @@ class DockingTab(QWidget):
         self.main_window._show_error("Error", f"Error during docking:\n{error_msg}")
 
     def load_results(self):
-        """Load docking results from an existing run (e.g. DSDP from Linux)."""
-        if self.main_window._docking_worker is not None:
+        """Dispatch by package metadata, independently of the next search's settings."""
+        selected = self._engine_combo.currentData()
+        if self.main_window._docking_worker is not None or selected not in _SERVER_CAPABLE:
             return
         try:
-             # Validate prerequisites matching start_docking
             if not self.main_window._protein_parser or not self.main_window._ligand_pdbqt_files:
-                 self.main_window._show_warning("Error", "Please make sure Protein and Ligands are processed and loaded first.")
-                 return
+                self.main_window._show_warning("Error", "Please make sure Protein and Ligands are processed and loaded first.")
+                return
 
             # Select results directory
             result_dir = QFileDialog.getExistingDirectory(
@@ -702,72 +733,44 @@ class DockingTab(QWidget):
             self.main_window._last_dir = result_dir
             
             if not (pathlib.Path(result_dir) / "index.csv").exists():
-                self.main_window._show_warning("Error", "Please select the folder containing index.csv, usually the dsdp_job/gnina_job folder.")
+                self.main_window._show_warning("Error", "Select the copied job folder containing index.csv, not its results subfolder.")
                 return
 
-            # Re-initialize docking instance if needed, or update if exists.
-            # We strictly need to match the current GUI state (protein/ligands) to the loaded results.
-            # So we create a new docking instance with current GUI parameters but dummy engine settings
-            # just to use the loading capability.
-            
-            # We need minimal valid parameters to init Docking
-            try:
-                # Try to read docking config first to get engine and flexible residues
-                import json
-                config_path = pathlib.Path(result_dir) / "docking_config.json"
-                engine = "vina-classic"  # Safe default
-                flexible_residues = ""
-                scoring = "vina"
-                cnn_scoring = "rescore"  # Default CNN scoring mode
-                
-                if config_path.exists():
-                    try:
-                        with open(config_path, "r", encoding="utf-8") as f:
-                            config_data = json.load(f)
-                        engine = config_data.get("engine", "vina-classic")
-                        flexible_residues = config_data.get("flexible_residues", "")
-                        scoring = config_data.get("scoring", "vina")
-                        cnn_scoring = config_data.get("cnn_scoring", "rescore")
-                        print(f"Loaded config: engine={engine}, flexible_residues={flexible_residues}, scoring={scoring}, cnn_scoring={cnn_scoring}")
-                    except Exception as e:
-                        print(f"Warning: Failed to read config: {e}")
-                
-                # Loading an existing job only needs the structure inputs, not a new search budget.
-                protein_pdbqt = self.main_window._protein_parser.get_generated_pdbqt_path()
-                docking_range = self.main_window._protein_parser.get_generated_docking_range()
-                
-                # Use smina as engine if flexible residues are present (supports flex loading)
-                # Note: We need an engine that supports flexible_residues parameter
-                if flexible_residues and engine not in ["smina", "gnina"]:
-                    engine = "smina"  # Use smina for flexible residue support
-                
-                loaded_docking = docking.Docking(
-                    protein_pdbqt=str(protein_pdbqt),
-                    ligand_pdbqts=[str(p) for p in self.main_window._ligand_pdbqt_files],
-                    ligand_smiles=self.main_window._ligand_smiles_list,
-                    docking_range=docking_range,
-                    scoring=scoring,
-                    output_dir=result_dir, # Temporary, won't be used for writing
-                    engine=engine,
-                    flexible_residues=flexible_residues,
-                    cnn_scoring=cnn_scoring
-                )
-                
-                # Keep the current results if loading fails.
-                results = loaded_docking.load_dsdp_results(result_dir)
-                if not any(loaded_docking.get_affinity_values()):
-                    self.main_window._show_warning(
-                        "No docking poses loaded",
-                        f"No usable results were found for the current ligands in:\n{result_dir}\n\n"
-                        "Check that the folder contains the matching index and completed docking files.",
-                    )
-                    return
-                self.main_window._docking_instance = loaded_docking
-                self._on_docking_finished(results, result_dir)
-                
-            except Exception as e:
-                self.main_window._show_error("Error", f"Failed to load results:\n{str(e)}")
-                traceback.print_exc()
-                
+            root = pathlib.Path(result_dir)
+            config_path = root / 'docking_config.json'
+            config = json.loads(config_path.read_text(encoding='utf-8')) if config_path.exists() else {}
+            # Legacy jobs can lack metadata. Never interpret a damaged backend package as legacy flex.
+            engine = config.get('engine', selected if selected in _SERVER_ONLY else 'DSDP')
+            is_backend = engine == docking.DEFAULT_ENGINE
+            with (root / 'index.csv').open(encoding='utf-8', newline='') as stream:
+                backend_index = 'SHA256' in next(csv.reader(stream), [])
+            if not is_backend and (backend_index or (root / 'run_pydock.sh').exists()
+                                   or (root / 'bfee_job').exists() or 'format' in config):
+                raise ValueError('Missing or inconsistent BFEE-Docking-Backend job configuration.')
+            if engine not in _SERVER_CAPABLE:
+                raise ValueError(f'Unknown server engine: {engine!r}.')
+            parser = self.main_window._protein_parser
+            candidate = docking.Docking(
+                protein_pdbqt=parser.get_generated_pdbqt_path(),
+                ligand_pdbqts=self.main_window._ligand_pdbqt_files,
+                ligand_smiles=self.main_window._ligand_smiles_list,
+                docking_range=config['docking_range'] if is_backend else parser.get_generated_docking_range(),
+                scoring=config.get('scoring', 'vina'), output_dir=result_dir, engine=engine,
+                flexible_residues=config.get('flexible_residues', ''), cnn_scoring=config.get('cnn_scoring', 'rescore'),
+                server_job=is_backend,
+            )
+            results = (candidate.load_pydock_results(root) if is_backend else candidate.load_dsdp_results(root))
+            if not any(candidate.get_affinity_values()):
+                reason = next((r['error'] for r in results if r.get('error')), 'Check the index and completed files.')
+                self.main_window._show_warning('No docking poses loaded',
+                    f'No usable results were found for the current ligands in:\n{result_dir}\n\n{reason}')
+                return
+            self.main_window._docking_instance = candidate
+            self._on_docking_finished(results, result_dir)
+            if (is_backend and candidate.get_last_docking_type() == 'flexible'
+                    and any(importlib.util.find_spec(m) is None for m in ('pydock', 'torch'))):
+                self.main_window._show_warning('Flexible poses imported', 'Scores and redocking boxes are available. '
+                    'Install BFEE-Docking-Backend and PyTorch locally for flexible pose preview and MD export.')
         except Exception as e:
+            self.main_window._show_error('Error', f'Failed to load results:\n{e}')
             traceback.print_exc()

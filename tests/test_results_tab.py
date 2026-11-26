@@ -1,5 +1,10 @@
+import importlib.util
+import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -10,6 +15,8 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QGroupBox, QLineEdit, QMessageBox, QTabWidget
 
 from bfee_docking.docking import Docking
+from bfee_docking.pdb_parser import PDBParser
+from bfee_docking.pydock_server import _match_ligands, digest
 from bfee_docking.tabs.docking_tab import DockingTab
 from bfee_docking.tabs.protein_tab import ProteinTab
 from bfee_docking.tabs.results_tab import ResultsTab
@@ -228,13 +235,13 @@ class ResultsTabTests(unittest.TestCase):
         self.assertEqual(tab._flexible_residues_input.text(), 'A:123')
         with patch.object(QMessageBox, 'question', return_value=QMessageBox.No) as confirm, \
                 patch('bfee_docking.tabs.docking_tab.docking.Docking') as create:
-            tab.start_docking()
+            tab._generate_server_inputs_btn.click()
             confirm.assert_called_once()
             create.assert_not_called()
         tab._flexible_residues_input.setText('A:124')
         with patch.object(QMessageBox, 'question') as confirm, \
                 patch('bfee_docking.tabs.docking_tab.docking.Docking') as create:
-            tab.start_docking()
+            tab._generate_server_inputs_btn.click()
             confirm.assert_not_called()
             self.assertEqual(create.call_args.kwargs['flexible_residues'], 'A:124')
 
@@ -245,12 +252,16 @@ class ResultsTabTests(unittest.TestCase):
                 with patch('bfee_docking.tabs.docking_tab.docking.Docking') as create:
                     generate = getattr(create.return_value, method)
                     generate.return_value = self.output / 'job'
+                    self.docking_tab._start_docking_btn.click()
                     self.docking_tab.start_docking()
+                    create.assert_not_called()
+                    self.docking_tab._generate_server_inputs_btn.click()
                     generate.assert_called_once()
                     self.assertIs(self.window._docking_instance, self.docking)
                     generate.side_effect = OSError('cannot write package')
                     with patch('bfee_docking.tabs.docking_tab.traceback.print_exc'):
-                        self.docking_tab.start_docking()
+                        self.docking_tab._generate_server_inputs_btn.click()
+                    self.assertEqual(generate.call_count, 2)
                     self.assertIs(self.window._docking_instance, self.docking)
                     self.assertEqual(self.results._pose_combo.currentData(), 0)
 
@@ -273,6 +284,8 @@ class ResultsTabTests(unittest.TestCase):
         candidate._ligand_pdbqts = self.window._ligand_pdbqt_files
         candidate._ligand_smiles = self.window._ligand_smiles_list
         self.docking_tab._engine_combo.setCurrentText('DSDP')
+        packaged_receptor = self.output / 'receptor.pdbqt'
+        packaged_receptor.write_text(atom, encoding='ascii')
         self.docking_tab._exhaustiveness_input.clear()  # Import doesn't run a search.
         with patch.object(QFileDialog, 'getExistingDirectory', return_value=str(self.output)), \
                 patch('bfee_docking.tabs.docking_tab.docking.Docking', return_value=candidate):
@@ -284,6 +297,7 @@ class ResultsTabTests(unittest.TestCase):
             self.docking_tab.load_results()
         self.assertIs(self.window._docking_instance, candidate)
         self.assertEqual(candidate.get_last_docking_type(), 'flexible')
+        self.assertEqual(candidate._docking_results[0]['receptor'], packaged_receptor)
         self.assertEqual(candidate._docking_results[0]['flexible_residue_output'], flex)
         self.assertEqual(self.results._pose_combo.currentText(), '0 (-9.21 kcal/mol)')
         warning = self.window._show_warning.call_args.args[1]
@@ -303,6 +317,123 @@ class ResultsTabTests(unittest.TestCase):
         self.assertEqual(docking._parse_vina_log(log + ['RUNTIME 12\n', '2 -8.7 2\n']), [-9.21])
         self.assertEqual(docking._parse_vina_log(log + ['2 nan 1\n', '3 -8.7 2\n']), [-9.21])
         self.assertEqual(docking._parse_vina_log(log + ['2 -8.7 2\n']), [-9.21, -8.7])
+
+    def test_action_buttons_follow_engine(self):
+        tab = self.docking_tab
+        for index in range(tab._engine_combo.count()):
+            tab._engine_combo.setCurrentIndex(index)
+            engine = tab._engine_combo.currentData()
+            with self.subTest(engine=engine):
+                server = engine in ('gnina', 'DSDP')
+                self.assertEqual(tab._start_docking_btn.isEnabled(), not server)
+                supports_server = server or engine == 'pydock'
+                self.assertEqual(tab._generate_server_inputs_btn.isEnabled(), supports_server)
+                self.assertEqual(tab._load_results_btn.isEnabled(), supports_server)
+                if not supports_server:
+                    with patch('bfee_docking.tabs.docking_tab.docking.Docking') as create:
+                        tab._generate_server_inputs_btn.click()
+                        tab.generate_server_inputs()
+                        create.assert_not_called()
+
+    @unittest.skipUnless(importlib.util.find_spec('pydock') and importlib.util.find_spec('torch'), 'backend required')
+    def test_portable_backend_job_round_trip_from_gui(self):
+        shell = shutil.which('sh')
+        if not shell and os.name == 'nt' and shutil.which('git'):
+            git_sh = Path(shutil.which('git')).resolve().parents[1] / 'bin/sh.exe'
+            shell = str(git_sh) if git_sh.is_file() else None
+        if not shell:
+            self.skipTest('POSIX shell required for the generated server launcher')
+        tab = self.docking_tab
+        receptor = self.window._protein_parser.get_generated_pdbqt_path()
+        def atom(i, name, xyz, kind):
+            return (f'ATOM  {i:5d} {name:^4s} VAL A  82B   ' + ''.join(f'{v:8.3f}' for v in xyz)
+                    + f'  1.00  0.00    -0.030 {kind}\n')
+        vals = [('N', (-1.28, .65, 0), 'N'), ('CA', (0, 0, 0), 'C'), ('C', (-.1, -1.51, 0), 'C'),
+                ('O', (-1.15, -2.16, 0), 'OA'), ('CB', (1.39, .59, 0), 'C'),
+                ('CG1', (2.37, -.47, .44), 'C'), ('CG2', (1.43, 1.76, 1.04), 'C')]
+        receptor.write_text(''.join(atom(i, *args) for i, args in enumerate(vals, 1)), encoding='ascii')
+        for path in self.window._ligand_pdbqt_files:
+            path.write_text('ROOT\n' + atom(1, 'C1', (4, 0, 0), 'C') + 'ENDROOT\nTORSDOF 0\n', encoding='ascii')
+        parser = object.__new__(PDBParser)
+        parser.set_custom_docking_range([3, 0, 0], [6, 6, 6])
+        parser._generated_pdbqt_file = receptor
+        self.window._protein_parser = parser
+        tab._exhaustiveness_input.setText('32')
+        tab._search_steps_input.setText('4')
+        tab._sub_swarms_input.setText('2')
+        tab._flexible_residues_input.setText('A:82B')
+        with patch('bfee_docking.docking.importlib.util.find_spec', return_value=None):
+            tab._generate_server_inputs_btn.click()
+        self.window._show_error.assert_not_called()
+        self.assertIsNone(self.window._docking_worker)
+        self.assertIs(self.window._docking_instance, self.docking)
+        generated, = (self.output / 'result').glob('pydock_job-*')
+        returned = generated.rename(self.output / "copied job '&")
+        config = json.loads((returned / 'docking_config.json').read_text())
+        self.assertEqual((config['global_optimizer'], config['local_optimizer'], config['niches']), ('pso', None, 2))
+        self.assertEqual(config['docking_range'], [[3, 0, 0], [6, 6, 6]])
+        command = [shell, (returned / 'run_pydock.sh').as_posix()]
+        env = {**os.environ, 'PYTHON': Path(sys.executable).as_posix(), 'PYTHONPATH': ''}
+        run = subprocess.run(command, cwd=self.output, env=env, capture_output=True, text=True, timeout=120)
+        logs = sorted((returned / 'results').glob('*_log.txt'))
+        self.assertEqual(run.returncode, 0, run.stderr + ''.join(p.read_text(errors='replace') for p in logs))
+        self.assertEqual(len(logs), 2)
+        self.assertIn('PSO sub-swarms: 2 requested', logs[0].read_text())
+        self.assertNotEqual(subprocess.run(command, cwd=self.output, env=env, capture_output=True).returncode, 0)
+        self.window._ligand_pdbqt_files.reverse()
+        self.window._ligand_smiles_list.reverse()
+        tab._engine_combo.setCurrentText('gnina')  # Import dispatches by package, not selected engine.
+        tab._exhaustiveness_input.clear()  # Import uses the saved job, not the search controls.
+        with patch.object(QFileDialog, 'getExistingDirectory', return_value=str(returned)):
+            tab._load_results_btn.click()
+            job = self.window._docking_instance
+            self.window._show_error.assert_not_called()
+            self.assertTrue(all(job.get_affinity_values()))
+            r = job._docking_results[0]
+            self.assertEqual(r['log'].name, 'ligand_0002_log.txt')
+            self.assertEqual(r['receptor'], returned / 'receptor.pdbqt')
+            self.assertEqual(r['affinities'], job._pydock_pose_affinities(r['output']))
+            files = job.output_MD_prepper_files(0, 0, self.output / 'exported')
+            self.assertIn('PYDOCK ATOM IDENTITY', files['flexible_residue'].read_text())
+            sides = r['flexible_residue_output']
+            sides.write_bytes(sides.read_bytes().replace(b'A  82B', b'B  82B'))
+            with self.assertRaisesRegex(ValueError, 'has changed'):
+                job.output_MD_prepper_files(0, 0, self.output / 'exported')
+            with self.assertRaisesRegex(ValueError, 'has changed'):
+                job.open_results(0, 0)
+            tab._load_results_btn.click()
+            partial = self.window._docking_instance
+            self.assertIn('do not match', partial._docking_results[0]['error'])
+            self.assertEqual(partial.get_affinity_values()[0], [])
+            self.assertTrue(partial.get_affinity_values()[1])
+            cfg_path = returned / 'docking_config.json'
+            original_config = cfg_path.read_bytes()
+            cfg_path.write_text(json.dumps(dict(config, scoring='other-scorer')), encoding='utf-8')
+            tab._load_results_btn.click()
+            self.assertIn('No usable results', self.window._show_warning.call_args.args[1])
+            self.assertIs(self.window._docking_instance, partial)
+            cfg_path.write_bytes(original_config)
+            (returned / 'receptor.pdbqt').write_text('different receptor')
+            with patch('bfee_docking.tabs.docking_tab.traceback.print_exc'):
+                tab._load_results_btn.click()
+            self.assertIn('does not match', self.window._show_error.call_args.args[1])
+            self.assertIs(self.window._docking_instance, partial)
+
+    def test_moved_ligands_with_same_name_and_smiles_match_once_by_content(self):
+        paths, rows = [], []
+        for i in range(2):
+            path = self.output / str(i) / 'same.pdbqt'
+            path.parent.mkdir()
+            path.write_text(f'different coordinates {i}')
+            paths.append(path)
+            rows.append(dict(Filename=f'ligand_{i+1:04d}.pdbqt', OriginalPath=f'old/{i}/same.pdbqt',
+                             SMILES='C', SHA256=digest(path)))
+        job = SimpleNamespace(_ligand_pdbqts=paths[::-1], _ligand_smiles=['C', 'C'])
+        self.assertEqual(list(_match_ligands(job, rows)), [('ligand_0002.pdbqt', None), ('ligand_0001.pdbqt', None)])
+        paths[1].write_bytes(paths[0].read_bytes())
+        self.assertTrue(all(error for _, error in _match_ligands(job, rows)))
+        rows[0]['OriginalPath'] = str(paths[0])
+        self.assertEqual(list(_match_ligands(job, rows))[1], ('ligand_0001.pdbqt', None))
 
     def test_running_local_job_blocks_loading_even_after_engine_change(self):
         self.window._docking_worker = Mock()

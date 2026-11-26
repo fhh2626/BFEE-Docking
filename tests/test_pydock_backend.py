@@ -60,7 +60,8 @@ class PyDockBackendTests(unittest.TestCase):
         self.assertTrue(tab._scoring_combo.isEnabled())
         self.assertTrue(tab._flexible_residues_input.isEnabled())
         self.assertFalse(tab._cnn_mode_combo.isEnabled())
-        self.assertFalse(tab._load_results_btn.isEnabled())
+        self.assertTrue(tab._generate_server_inputs_btn.isEnabled())
+        self.assertTrue(tab._load_results_btn.isEnabled())
         tab._engine_combo.setCurrentText('smina')
         self.assertTrue(tab._scoring_combo.isEnabled())
         self.assertTrue(tab._flexible_residues_input.isEnabled())
@@ -159,7 +160,7 @@ class PyDockBackendTests(unittest.TestCase):
         tab._sub_swarms_input.setText('2')
         tab._scoring_combo.setCurrentText('vinardo')
         with patch('bfee_docking.tabs.docking_tab.DockingWorker.start'):
-            tab.start_docking()
+            tab._start_docking_btn.click()
         result, = window._docking_worker.docking_instance.run_docking()
         self.assertTrue(result['success'], result)
         from joblib import cpu_count
@@ -424,9 +425,11 @@ class PyDockBackendTests(unittest.TestCase):
             self.assertIn('Scoring: gradless | Global optimizer: pso | Local optimizer: (none)', result['stdout'])
             tab._engine_combo.setCurrentText('gnina')
             self.assertFalse(tab._start_docking_btn.isEnabled())
+            self.assertFalse(tab._generate_server_inputs_btn.isEnabled())
             self.assertFalse(tab._load_results_btn.isEnabled())
             tab._on_local_worker_stopped()
-            self.assertTrue(tab._start_docking_btn.isEnabled())
+            self.assertFalse(tab._start_docking_btn.isEnabled())
+            self.assertTrue(tab._generate_server_inputs_btn.isEnabled())
             self.assertTrue(tab._load_results_btn.isEnabled())
             tab._engine_combo.setCurrentIndex(tab._engine_combo.findData(DEFAULT_ENGINE))
             self.assertEqual(tab._scoring_combo.currentText(), 'gradless')
@@ -523,7 +526,7 @@ class PyDockBackendTests(unittest.TestCase):
                                 ('--exhaustiveness', '2'), ('--num_modes', '2'), ('--energy_range', '3.0')]:
                 self.assertEqual(cmd[cmd.index(flag) + 1], value)
             self.assertIn('--center_x=-1e-05', cmd)
-            self.assertIn('--size_z=6', cmd)
+            self.assertEqual(float(next(arg.split('=', 1)[1] for arg in cmd if arg.startswith('--size_z='))), 6)
             self.assertNotIn('--flexres', cmd)
             second = pdbqt_atom(1, 'C1', (2, 1, 0))
             Path(cmd[cmd.index('--out') + 1]).write_text(
