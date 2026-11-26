@@ -2,13 +2,33 @@ import json
 import pathlib
 import sys
 import traceback
+from PySide6.QtGui import QIntValidator
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-    QGroupBox, QDoubleSpinBox, QSpinBox, QComboBox, QProgressBar, QFileDialog, QMessageBox, QSizePolicy
+    QGroupBox, QDoubleSpinBox, QComboBox, QProgressBar, QFileDialog, QMessageBox, QSizePolicy
 )
-from PySide6.QtCore import QCoreApplication, QProcess, QProcessEnvironment, QSignalBlocker, QThread, QTimer, Qt, Signal
+from PySide6.QtCore import QCoreApplication, QLocale, QProcess, QProcessEnvironment, QSignalBlocker, QThread, QTimer, Qt, Signal
 
 from .. import docking
+
+# Defaults are keyed by (engine, global optimizer). Each key change resets the search inputs.
+_DEFAULT_SEARCH_PROFILE = (32, docking.DEFAULT_SEARCH_STEPS, 16)
+_SEARCH_PROFILES = {
+    ('DSDP', None): (384, docking.DEFAULT_SEARCH_STEPS, 16),
+    (docking.DEFAULT_ENGINE, 'pso'): (640, 3000, 16),
+}
+
+
+def _positive_int_edit():
+    field = QLineEdit()
+    validator = QIntValidator(1, 2_147_483_647, field)
+    locale = QLocale.c()
+    locale.setNumberOptions(QLocale.RejectGroupSeparator)
+    validator.setLocale(locale)
+    field.setValidator(validator)
+    field.setMaximumWidth(80)
+    return field
+
 
 _GRADIENT_PROBE_TIMEOUT_MS = 30000
 # Reserve the IPC pipe before importing plugin code. Ordinary plugin output,
@@ -71,7 +91,8 @@ class DockingTab(QWidget):
         self.main_window = main_window
         self._flexible_residues_need_review = False
         self._previous_engine = None
-        self._engine_choices = {}
+        self._engine_scoring = {}
+        self._search_profile = None
         self._gradient_cache = dict.fromkeys(docking.PYDOCK_SCORERS, True)  # Backend's built-in Vina family.
         self._gradient_probes = probes = {}
         self.destroyed.connect(lambda: _stop_gradient_probes(probes))
@@ -93,9 +114,7 @@ class DockingTab(QWidget):
         row1_layout.addStretch()
         
         row1_layout.addWidget(QLabel("Exhaustiveness:"))
-        self._exhaustiveness_input = QLineEdit()
-        self._exhaustiveness_input.setText("32")
-        self._exhaustiveness_input.setMaximumWidth(80)
+        self._exhaustiveness_input = _positive_int_edit()
         row1_layout.addWidget(self._exhaustiveness_input)
         
         row1_layout.addWidget(QLabel("Number of Modes:"))
@@ -172,19 +191,20 @@ class DockingTab(QWidget):
             excluded = docking.ambiguous_backend_plugins(group, builtins)
             if excluded:
                 combo.setToolTip('Unavailable (multiple installed PyDock providers): ' + ', '.join(excluded))
-        self._global_optimizer_combo.currentIndexChanged.connect(self._on_global_optimizer_changed)
-        self._on_global_optimizer_changed()
         opt_layout.addWidget(self._local_optimizer_combo)
         opt_layout.addStretch()
 
         steps_layout = QHBoxLayout()
         steps_layout.addStretch()
         steps_layout.addWidget(QLabel("Search Steps:"))
-        self._search_steps_input = QSpinBox()
-        self._search_steps_input.setRange(1, 2_147_483_647)
-        self._search_steps_input.setValue(docking.DEFAULT_SEARCH_STEPS)
-        self._search_steps_input.setToolTip("Number of PSO swarm updates or Monte Carlo steps per trajectory.")
+        self._search_steps_input = _positive_int_edit()
+        self._search_steps_input.setToolTip("Search iteration budget for the selected global optimizer.")
         steps_layout.addWidget(self._search_steps_input)
+        self._sub_swarms_label = QLabel("Sub-swarms:")
+        self._sub_swarms_input = _positive_int_edit()
+        self._sub_swarms_input.setToolTip("Requested PSO sub-swarms. The backend may use fewer if the particle count is too low.")
+        steps_layout.addWidget(self._sub_swarms_label)
+        steps_layout.addWidget(self._sub_swarms_input)
         steps_layout.addWidget(QLabel("Compute Device:"))
         self._device_combo = QComboBox()
         self._device_combo.addItem('CPU', 'cpu')
@@ -245,6 +265,8 @@ class DockingTab(QWidget):
         
         # Initialize the enabled/disabled state based on default engine
         self._scoring_combo.currentTextChanged.connect(self._refresh_scorer)
+        self._global_optimizer_combo.currentIndexChanged.connect(self._on_global_optimizer_changed)
+        self._on_global_optimizer_changed()
         self._on_engine_changed()
 
     def _on_global_optimizer_changed(self):
@@ -258,6 +280,24 @@ class DockingTab(QWidget):
             if has_no_refinement:
                 combo.removeItem(0)
             combo.setCurrentIndex(combo.findData('bfgs'))
+        self._update_search_profile()
+
+    def _update_search_profile(self):
+        engine = self._engine_combo.currentData()
+        optimizer = self._global_optimizer_combo.currentData() if engine == docking.DEFAULT_ENGINE else None
+        key = (engine, optimizer)
+        is_pso = key == (docking.DEFAULT_ENGINE, 'pso')
+        # A pending gradient probe can still switch the optimizer and its preset.
+        self._exhaustiveness_input.setEnabled(self._scorer_ready)
+        self._search_steps_input.setEnabled(self._scorer_ready and engine == docking.DEFAULT_ENGINE)
+        self._sub_swarms_input.setEnabled(self._scorer_ready and is_pso)
+        self._sub_swarms_label.setEnabled(self._scorer_ready and is_pso)
+        if key != self._search_profile:
+            self._search_profile = key
+            exhaustiveness, steps, niches = _SEARCH_PROFILES.get(key, _DEFAULT_SEARCH_PROFILE)
+            self._exhaustiveness_input.setText(str(exhaustiveness))
+            self._search_steps_input.setText(str(steps))
+            self._sub_swarms_input.setText(str(niches))
 
     def _on_app_quit(self):
         _stop_gradient_probes(self._gradient_probes)
@@ -348,15 +388,15 @@ class DockingTab(QWidget):
         self._gradient_note.setText(note)
         self._gradient_note.setVisible(bool(note))
         self._scorer_ready = supported is not None
+        self._update_search_profile()
         self._start_docking_btn.setEnabled(self._scorer_ready and self.main_window._docking_worker is None)
 
     def _on_engine_changed(self):
         """Handle engine selection changes."""
         engine_name = self._engine_combo.currentData()
         if self._previous_engine is not None:
-            self._engine_choices[self._previous_engine] = (self._scoring_combo.currentText(),
-                                                          self._exhaustiveness_input.text())
-        scoring, exhaustiveness = self._engine_choices.get(engine_name, ('vina', '384' if engine_name == 'DSDP' else '32'))
+            self._engine_scoring[self._previous_engine] = self._scoring_combo.currentText()
+        scoring = self._engine_scoring.get(engine_name, 'vina')
         choices = docking.scoring_options(engine_name)
         with QSignalBlocker(self._scoring_combo):
             self._scoring_combo.clear()
@@ -364,7 +404,6 @@ class DockingTab(QWidget):
             self._scoring_combo.setCurrentText(scoring if scoring in choices else choices[0])
         self._scoring_combo.setEnabled(len(choices) > 1)
         self._scoring_label.setEnabled(len(choices) > 1)
-        self._exhaustiveness_input.setText(exhaustiveness)
         self._previous_engine = engine_name
         self._backend_options.setEnabled(engine_name == docking.DEFAULT_ENGINE)
         self._refresh_scorer()
@@ -439,18 +478,30 @@ class DockingTab(QWidget):
                     "Docking range not set. Please select a docking region mode in Protein tab.")
                 return
             
-            # Get docking parameters
-            try:
-                exhaustiveness = int(self._exhaustiveness_input.text())
-                num_modes = int(self._num_modes_input.value())
-                energy_range = self._energy_range_input.value()
-            except ValueError:
-                self.main_window._show_warning("Error", 
-                    "Invalid docking parameters. Please enter valid numbers.")
-                return
-            
             scoring = self._scoring_combo.currentText()
             engine = self._engine_combo.currentData()
+            optimizer = self._global_optimizer_combo.currentData() if engine == docking.DEFAULT_ENGINE else None
+            fields = [('Exhaustiveness', self._exhaustiveness_input)]
+            if engine == docking.DEFAULT_ENGINE:
+                fields.append(('Search Steps', self._search_steps_input))
+                if optimizer == 'pso':
+                    fields.append(('Sub-swarms', self._sub_swarms_input))
+            for label, field in fields:
+                if not field.hasAcceptableInput():
+                    self.main_window._show_warning('Error', f'{label} must be a positive integer.')
+                    field.setFocus()
+                    return
+            exhaustiveness = int(self._exhaustiveness_input.text())
+            num_modes = int(self._num_modes_input.value())
+            energy_range = self._energy_range_input.value()
+            backend_params = {}
+            if engine == docking.DEFAULT_ENGINE:
+                backend_params = dict(global_optimizer=optimizer,
+                                      local_optimizer=self._local_optimizer_combo.currentData(),
+                                      search_steps=int(self._search_steps_input.text()),
+                                      device=self._device_combo.currentData())
+                if optimizer == 'pso':
+                    backend_params['niches'] = int(self._sub_swarms_input.text())
 
             flexible_residues = ""
             if engine in docking.FLEXIBLE_ENGINES:
@@ -491,11 +542,7 @@ class DockingTab(QWidget):
                 engine=engine,
                 flexible_residues=flexible_residues,
                 cnn_scoring=cnn_scoring,
-                **({'global_optimizer': self._global_optimizer_combo.currentData(),
-                    'local_optimizer': self._local_optimizer_combo.currentData(),
-                    'search_steps': self._search_steps_input.value(),
-                    'device': self._device_combo.currentData()}
-                   if engine == docking.DEFAULT_ENGINE else {}),
+                **backend_params,
             )
             
             print("Docking object created")
@@ -685,12 +732,9 @@ class DockingTab(QWidget):
                     except Exception as e:
                         print(f"Warning: Failed to read config: {e}")
                 
-                # Use current settings from GUI
+                # Loading an existing job only needs the structure inputs, not a new search budget.
                 protein_pdbqt = self.main_window._protein_parser.get_generated_pdbqt_path()
                 docking_range = self.main_window._protein_parser.get_generated_docking_range()
-                exhaustiveness = int(self._exhaustiveness_input.text())
-                num_modes = int(self._num_modes_input.value())
-                energy_range = self._energy_range_input.value()
                 
                 # Use smina as engine if flexible residues are present (supports flex loading)
                 # Note: We need an engine that supports flexible_residues parameter
@@ -702,11 +746,8 @@ class DockingTab(QWidget):
                     ligand_pdbqts=[str(p) for p in self.main_window._ligand_pdbqt_files],
                     ligand_smiles=self.main_window._ligand_smiles_list,
                     docking_range=docking_range,
-                    exhaustiveness=exhaustiveness,
-                    num_modes=num_modes,
                     scoring=scoring,
                     output_dir=result_dir, # Temporary, won't be used for writing
-                    energy_range=energy_range,
                     engine=engine,
                     flexible_residues=flexible_residues,
                     cnn_scoring=cnn_scoring

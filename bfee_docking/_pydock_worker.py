@@ -55,10 +55,14 @@ def main(argv=None):
     parser.add_argument("--global_optimizer", required=True)
     parser.add_argument("--local_optimizer")
     parser.add_argument("--search_steps", type=int, required=True)
+    parser.add_argument("--niches", type=int)
     parser.add_argument("--exhaustiveness", type=int, required=True)
     parser.add_argument("--num_modes", type=int, required=True)
     parser.add_argument("--energy_range", type=float, required=True)
     args = parser.parse_args(argv)
+
+    if args.niches is not None and (args.global_optimizer != 'pso' or args.niches < 1):
+        parser.error('--niches requires PSO and a positive integer')
 
     import torch
     from pydock.api import prepare_receptor
@@ -75,9 +79,17 @@ def main(argv=None):
         raise ValueError('Local Optimization None is only supported with PSO.')
     space = SearchSpace((args.center_x, args.center_y, args.center_z),
                         (args.size_x, args.size_y, args.size_z))
+    global_optimizer = args.global_optimizer
+    if args.niches is not None:
+        from pydock.search.pso import PSOOptimizer
+
+        try:
+            global_optimizer = PSOOptimizer(niches=args.niches)
+        except TypeError as exc:
+            raise RuntimeError('This PyDock version does not support PSO Sub-swarms. Update BFEE-Docking-Backend.') from exc
     config = DockingConfig(scoring=args.scoring, exhaustiveness=args.exhaustiveness,
                            num_modes=args.num_modes, energy_range=args.energy_range, search_steps=args.search_steps,
-                           global_optimizer=args.global_optimizer, refine=refine,
+                           global_optimizer=global_optimizer, refine=refine,
                            # DockingConfig validates the name even if no local optimizer is constructed.
                            local_optimizer=args.local_optimizer if refine else 'bfgs')
     with closing(iter_ligands(args.ligand, seed=config.seed, smina=True)) as records:
@@ -94,8 +106,10 @@ def main(argv=None):
     report = logging.Logger(__name__, logging.INFO)
     report.addHandler(logging.StreamHandler(sys.stdout))
     report.info("Scoring: %s | Global optimizer: %s | Local optimizer: %s | Search steps: %d",
-                config.scoring, config.global_optimizer, args.local_optimizer if refine else '(none)',
+                config.scoring, args.global_optimizer, args.local_optimizer if refine else '(none)',
                 config.search_steps)
+    if args.niches is not None:
+        report.info('PSO sub-swarms: %d requested', args.niches)
     if receptor.skipped:
         report.info("Skipped non-rotatable residues: %s", ", ".join(receptor.skipped))
     loop_start = perf_counter()

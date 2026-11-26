@@ -105,7 +105,7 @@ class Docking:
         flexible_residues: str = "",
         cnn_scoring: str = "rescore",
         *, global_optimizer: str = "monte_carlo", local_optimizer: str | None = "bfgs",
-        search_steps: int = DEFAULT_SEARCH_STEPS, device: str = 'cpu',
+        search_steps: int = DEFAULT_SEARCH_STEPS, device: str = 'cpu', niches: int | None = None,
     ):
         """
         Initialize the Docking class.
@@ -137,6 +137,7 @@ class Docking:
                 retain the Monte Carlo/BFGS defaults. Pass None to skip refinement with PSO.
             search_steps: Number of global search rounds (PyDock only, default: 24).
             device: 'cpu' or 'cuda' for PyDock. 'cuda' uses the compatible GPU with the most total memory.
+            niches: Requested sub-swarms for PyDock PSO. None preserves the backend default.
         
         Raises:
             FileNotFoundError: If protein PDBQT file doesn't exist.
@@ -190,8 +191,14 @@ class Docking:
                     raise ValueError('Local Optimization None is only supported with PSO.')
             else:
                 _check_backend_choice('local_optimizers', PYDOCK_LOCAL_OPTIMIZERS, local_optimizer)
+        if niches is not None:
+            if engine != DEFAULT_ENGINE or global_optimizer != 'pso':
+                raise ValueError('Sub-swarms is only supported with PyDock PSO.')
+            if type(niches) is not int or niches < 1:
+                raise ValueError('niches must be a positive integer')
         self._device = device
         self._search_steps = search_steps
+        self._niches = niches
         self._global_optimizer = global_optimizer
         self._local_optimizer = local_optimizer
         self._flexible_residues = flexible_residues if engine in FLEXIBLE_ENGINES else ""
@@ -573,6 +580,8 @@ class Docking:
                        "--energy_range", str(energy_range)]
                 if self._local_optimizer is not None:
                     cmd.append(f"--local_optimizer={self._local_optimizer}")
+                if self._niches is not None:
+                    cmd.extend(('--niches', str(self._niches)))
                 for prefix, values in (("center", center), ("size", size)):
                     for axis, value in zip("xyz", values):
                         # Older argparse versions mistake negative exponents for options.

@@ -273,6 +273,7 @@ class ResultsTabTests(unittest.TestCase):
         candidate._ligand_pdbqts = self.window._ligand_pdbqt_files
         candidate._ligand_smiles = self.window._ligand_smiles_list
         self.docking_tab._engine_combo.setCurrentText('DSDP')
+        self.docking_tab._exhaustiveness_input.clear()  # Import doesn't run a search.
         with patch.object(QFileDialog, 'getExistingDirectory', return_value=str(self.output)), \
                 patch('bfee_docking.tabs.docking_tab.docking.Docking', return_value=candidate):
             self.docking_tab.load_results()

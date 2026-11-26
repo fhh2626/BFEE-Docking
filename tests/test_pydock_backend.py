@@ -81,11 +81,19 @@ class PyDockBackendTests(unittest.TestCase):
         self.assertEqual(tab._local_optimizer_combo.currentText(), 'BFGS')
         tab._global_optimizer_combo.setCurrentText('PSO')
         self.assertEqual(tab._local_optimizer_combo.currentText(), 'None')
-        self.assertEqual(tab._search_steps_input.value(), 24)
-        self.assertEqual(tab._search_steps_input.minimum(), 1)
-        tab._search_steps_input.setValue(37)
+        self.assertEqual(tab._exhaustiveness_input.text(), '640')
+        self.assertEqual(tab._search_steps_input.text(), '3000')
+        self.assertEqual(tab._sub_swarms_input.text(), '16')
+        self.assertTrue(tab._sub_swarms_input.isEnabled())
+        tab._search_steps_input.setText('37')
+        tab._sub_swarms_input.setText('3')
         tab._scoring_combo.setCurrentText('vinardo')
+        self.assertEqual(tab._search_steps_input.text(), '37')
+        self.assertEqual(tab._sub_swarms_input.text(), '3')
         tab._global_optimizer_combo.setCurrentText('Monte Carlo')
+        self.assertEqual(tab._exhaustiveness_input.text(), '32')
+        self.assertEqual(tab._search_steps_input.text(), '24')
+        self.assertFalse(tab._sub_swarms_input.isEnabled())
         tab._exhaustiveness_input.setText('16')
         for engine in ('DSDP', 'gnina', 'vina-new', 'qvina2', 'smina', 'qvinaw', 'vina-classic'):
             with self.subTest(engine=engine):
@@ -93,37 +101,62 @@ class PyDockBackendTests(unittest.TestCase):
                 self.assertFalse(tab._global_optimizer_combo.isEnabled())
                 self.assertFalse(tab._local_optimizer_combo.isEnabled())
                 self.assertFalse(tab._search_steps_input.isEnabled())
+                self.assertFalse(tab._sub_swarms_input.isEnabled())
                 self.assertFalse(tab._device_combo.isEnabled())
                 self.assertEqual(tab._cnn_mode_combo.isEnabled(), engine == 'gnina')
                 variable = engine in ('gnina', 'vina-new', 'smina')
                 self.assertEqual(tab._scoring_combo.isEnabled(), variable)
                 self.assertEqual([tab._scoring_combo.itemText(i) for i in range(tab._scoring_combo.count())],
                                  ['vina', 'vinardo'] if variable else ['vina'])
-                if engine == 'DSDP':
-                    self.assertEqual(tab._exhaustiveness_input.text(), '384')
+                self.assertEqual(tab._exhaustiveness_input.text(), '384' if engine == 'DSDP' else '32')
+                tab._exhaustiveness_input.setText('19')
                 tab._engine_combo.setCurrentIndex(tab._engine_combo.findData(DEFAULT_ENGINE))
                 self.assertTrue(tab._scoring_combo.isEnabled())
                 self.assertEqual(tab._scoring_combo.currentText(), 'vinardo')
-                self.assertEqual(tab._exhaustiveness_input.text(), '16')
+                self.assertEqual(tab._exhaustiveness_input.text(), '32')
                 self.assertTrue(tab._global_optimizer_combo.isEnabled())
                 self.assertTrue(tab._local_optimizer_combo.isEnabled())
                 self.assertTrue(tab._search_steps_input.isEnabled())
                 self.assertTrue(tab._device_combo.isEnabled())
                 self.assertEqual(tab._device_combo.currentData(), 'cuda')
-                self.assertEqual(tab._search_steps_input.value(), 37)
+                self.assertEqual(tab._search_steps_input.text(), '24')
+                self.assertFalse(tab._sub_swarms_input.isEnabled())
                 self.assertEqual(tab._global_optimizer_combo.currentData(), 'monte_carlo')
+        tab._global_optimizer_combo.setCurrentText('PSO')
+        for _ in range(2):
+            tab._exhaustiveness_input.setText('50')
+            tab._search_steps_input.setText('17')
+            tab._sub_swarms_input.setText('4')
+            tab._engine_combo.setCurrentText('DSDP')
+            self.assertEqual(tab._exhaustiveness_input.text(), '384')
+            self.assertFalse(tab._sub_swarms_input.isEnabled())
+            tab._exhaustiveness_input.setText('7')
+            tab._engine_combo.setCurrentIndex(tab._engine_combo.findData(DEFAULT_ENGINE))
+            self.assertEqual(tab._exhaustiveness_input.text(), '640')
+            self.assertEqual(tab._search_steps_input.text(), '3000')
+            self.assertEqual(tab._sub_swarms_input.text(), '16')
+            self.assertTrue(tab._sub_swarms_input.isEnabled())
 
     @unittest.skipUnless(importlib.util.find_spec('pydock') and importlib.util.find_spec('torch'),
                          'PyDock Torch is not installed')
     def test_gui_start_passes_default_optimizers_to_real_worker(self):
         window = SimpleNamespace(_output_directory=self.output, _protein_parser=Mock(), _docking_worker=None,
-                                 _ligand_pdbqt_files=[self.ligand], _ligand_smiles_list=['C'], _results_tab=Mock())
+                                 _ligand_pdbqt_files=[self.ligand], _ligand_smiles_list=['C'], _results_tab=Mock(),
+                                 _show_warning=Mock())
         window._protein_parser.get_generated_pdbqt_path.return_value = self.receptor
         window._protein_parser.get_generated_docking_range.return_value = [[3, 0, 0], [6, 6, 6]]
         tab = DockingTab(window)
         self.addCleanup(tab.close)
-        tab._exhaustiveness_input.setText('2')
-        tab._search_steps_input.setValue(7)
+        for field in (tab._search_steps_input, tab._sub_swarms_input):
+            old_value = field.text()
+            field.clear()
+            tab.start_docking()
+            self.assertIn('must be a positive integer', window._show_warning.call_args.args[1])
+            self.assertIsNone(window._docking_worker)
+            field.setText(old_value)
+        tab._exhaustiveness_input.setText('48')
+        tab._search_steps_input.setText('7')
+        tab._sub_swarms_input.setText('2')
         tab._scoring_combo.setCurrentText('vinardo')
         with patch('bfee_docking.tabs.docking_tab.DockingWorker.start'):
             tab.start_docking()
@@ -132,6 +165,7 @@ class PyDockBackendTests(unittest.TestCase):
         from joblib import cpu_count
         self.assertIn(f'Compute device: CPU | Torch threads: {cpu_count(only_physical_cores=True)}', result['stdout'])
         self.assertIn('Scoring: vinardo | Global optimizer: pso | Local optimizer: (none) | Search steps: 7', result['stdout'])
+        self.assertIn('PSO sub-swarms: 2 requested', result['stdout'])
         results_tab = ResultsTab(SimpleNamespace(_docking_instance=window._docking_worker.docking_instance))
         self.addCleanup(results_tab.close)
         self.assertTrue(results_tab._pose_combo.currentText().endswith(' kcal/mol)'))
@@ -167,6 +201,7 @@ class PyDockBackendTests(unittest.TestCase):
             return tuple(ep for ep in entries[group] if name is None or ep.name == name)
 
         def run_worker(cmd, **kwargs):
+            self.assertEqual('--niches' in cmd, '--global_optimizer=pso' in cmd)
             with patch.object(_pydock_worker, '_configure_device', return_value=('cpu', 'CPU')):
                 _pydock_worker.main(cmd[3:])
             return subprocess.CompletedProcess(cmd, 0, '', '')
@@ -192,13 +227,13 @@ class PyDockBackendTests(unittest.TestCase):
             # This test registers its plugin only in-process; the probe normally runs in another interpreter.
             tab._gradient_cache['-plugin'] = scorers.scoring_supports_gradients('-plugin')
             tab._scoring_combo.setCurrentText('-plugin')
-            tab._exhaustiveness_input.setText('1')
-            tab._search_steps_input.setValue(1)
             for local_name in ('None', '-plugin'):
                 with self.subTest(local_name=local_name):
                     if local_name == '-plugin':
                         tab._global_optimizer_combo.setCurrentIndex(tab._global_optimizer_combo.findData('-plugin'))
                     tab._local_optimizer_combo.setCurrentIndex(tab._local_optimizer_combo.findData(local_name))
+                    tab._exhaustiveness_input.setText('1')
+                    tab._search_steps_input.setText('1')
                     window._docking_worker = None
                     tab.start_docking()
                     instance = window._docking_worker.docking_instance
@@ -258,6 +293,26 @@ class PyDockBackendTests(unittest.TestCase):
         self.assertFalse(tab._start_docking_btn.isEnabled())
         tab._on_local_worker_stopped()
         self.assertTrue(tab._start_docking_btn.isEnabled())
+
+    def test_probe_blocks_edits_until_search_profile_is_known(self):
+        tab = self.make_probe_tab('probe')
+        tab._global_optimizer_combo.setCurrentText('Monte Carlo')
+        tab._exhaustiveness_input.setText('9')
+        with patch('bfee_docking.tabs.docking_tab._GRADIENT_PROBE_SCRIPT', 'print("false")'):
+            tab._scoring_combo.setCurrentText('probe')
+            self.assertFalse(tab._exhaustiveness_input.isEnabled())
+            self.assertFalse(tab._search_steps_input.isEnabled())
+            self.assertFalse(tab._sub_swarms_input.isEnabled())
+            self.wait_for_probes(tab)
+        self.assertEqual(tab._global_optimizer_combo.currentData(), 'pso')
+        for field, value in ((tab._exhaustiveness_input, '640'), (tab._search_steps_input, '3000'),
+                             (tab._sub_swarms_input, '16')):
+            self.assertTrue(field.isEnabled())
+            self.assertEqual(field.text(), value)
+        tab._engine_combo.setCurrentText('DSDP')
+        self.assertTrue(tab._exhaustiveness_input.isEnabled())
+        self.assertFalse(tab._search_steps_input.isEnabled())
+        self.assertFalse(tab._sub_swarms_input.isEnabled())
 
     def test_live_probe_timeout_and_failed_start_allow_retry(self):
         tab = self.make_probe_tab('probe')
@@ -356,8 +411,12 @@ class PyDockBackendTests(unittest.TestCase):
             self.assertFalse(tab._local_optimizer_combo.isEnabled())
             self.assertIsNone(tab._local_optimizer_combo.currentData())
             self.assertEqual(tab._global_optimizer_combo.currentData(), 'pso')
+            self.assertEqual(tab._exhaustiveness_input.text(), '640')
+            self.assertEqual(tab._search_steps_input.text(), '3000')
+            self.assertEqual(tab._sub_swarms_input.text(), '16')
+            self.assertTrue(tab._sub_swarms_input.isEnabled())
             tab._exhaustiveness_input.setText('2')
-            tab._search_steps_input.setValue(2)
+            tab._search_steps_input.setText('2')
             with patch('bfee_docking.tabs.docking_tab.DockingWorker.start'):
                 tab.start_docking()
             result, = window._docking_worker.docking_instance.run_docking()
