@@ -361,6 +361,8 @@ class ResultsTabTests(unittest.TestCase):
         tab._exhaustiveness_input.setText('32')
         tab._search_steps_input.setText('4')
         tab._sub_swarms_input.setText('2')
+        tab._rescoring_check.click()
+        tab._rescoring_combo.setCurrentText('vinardo')
         tab._flexible_residues_input.setText('A:82B')
         with patch('bfee_docking.docking.importlib.util.find_spec', return_value=None):
             tab._generate_server_inputs_btn.click()
@@ -372,6 +374,7 @@ class ResultsTabTests(unittest.TestCase):
         config = json.loads((returned / 'docking_config.json').read_text())
         self.assertEqual((config['global_optimizer'], config['local_optimizer'], config['niches']), ('pso', None, 2))
         self.assertEqual(config['docking_range'], [[3, 0, 0], [6, 6, 6]])
+        self.assertEqual((config['scoring'], config['rescoring']), ('vina', 'vinardo'))
         command = [shell, (returned / 'run_pydock.sh').as_posix()]
         env = {**os.environ, 'PYTHON': Path(sys.executable).as_posix(), 'PYTHONPATH': ''}
         run = subprocess.run(command, cwd=self.output, env=env, capture_output=True, text=True, timeout=120)
@@ -379,6 +382,7 @@ class ResultsTabTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr + ''.join(p.read_text(errors='replace') for p in logs))
         self.assertEqual(len(logs), 2)
         self.assertIn('PSO sub-swarms: 2 requested', logs[0].read_text())
+        self.assertIn('Final rescoring: vinardo', logs[0].read_text())
         self.assertNotEqual(subprocess.run(command, cwd=self.output, env=env, capture_output=True).returncode, 0)
         self.window._ligand_pdbqt_files.reverse()
         self.window._ligand_smiles_list.reverse()
@@ -389,6 +393,8 @@ class ResultsTabTests(unittest.TestCase):
             job = self.window._docking_instance
             self.window._show_error.assert_not_called()
             self.assertTrue(all(job.get_affinity_values()))
+            self.assertEqual(job._rescoring, 'vinardo')
+            self.assertEqual(job.get_score_unit(), 'kcal/mol')
             r = job._docking_results[0]
             self.assertEqual(r['log'].name, 'ligand_0002_log.txt')
             self.assertEqual(r['receptor'], returned / 'receptor.pdbqt')

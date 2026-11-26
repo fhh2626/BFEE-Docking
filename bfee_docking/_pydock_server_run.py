@@ -12,6 +12,12 @@ import sys
 
 
 FORMAT = 'bfee-pydock-2'
+RESCORING_FORMAT = 'bfee-pydock-3'
+
+
+def package_format(config):
+    # v2 readers derive final score units from the search function alone.
+    return FORMAT if config.get('rescoring') is None else RESCORING_FORMAT
 
 
 def digest(path):
@@ -39,6 +45,8 @@ def worker_args(cfg, receptor, ligand, poses, sides):
             f"--scoring={cfg['scoring']}", f"--global_optimizer={cfg['global_optimizer']}"]
     for key in ('search_steps', 'device', 'exhaustiveness', 'num_modes', 'energy_range'):
         args.extend((f'--{key}', str(cfg[key])))
+    if cfg.get('rescoring') is not None:
+        args.append(f"--rescoring={cfg['rescoring']}")
     if cfg['local_optimizer'] is not None:
         args.append(f"--local_optimizer={cfg['local_optimizer']}")
     if cfg['niches'] is not None:
@@ -57,7 +65,7 @@ def receipt(package, name, poses, sides):
 def run(root):
     cfg_path = root / 'docking_config.json'
     cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
-    if cfg.get('format') != FORMAT or cfg.get('engine') != 'pydock':
+    if cfg.get('format') != package_format(cfg) or cfg.get('engine') != 'pydock':
         raise ValueError('Not a supported BFEE-Docking-Backend server package.')
     rows = read_index(root)
     package = [digest(cfg_path), digest(root / 'index.csv')]

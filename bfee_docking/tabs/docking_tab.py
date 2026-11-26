@@ -6,7 +6,7 @@ import sys
 import traceback
 from PySide6.QtGui import QIntValidator
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QCheckBox,
     QGroupBox, QDoubleSpinBox, QComboBox, QProgressBar, QFileDialog, QMessageBox, QSizePolicy
 )
 from PySide6.QtCore import QCoreApplication, QLocale, QProcess, QProcessEnvironment, QSignalBlocker, QThread, QTimer, Qt, Signal
@@ -218,6 +218,22 @@ class DockingTab(QWidget):
         steps_layout.addWidget(self._device_combo)
         steps_layout.addStretch()
         backend_layout.addLayout(steps_layout)
+
+        rescore_layout = QHBoxLayout()
+        rescore_layout.addStretch()
+        self._rescoring_check = QCheckBox('Rescoring')
+        self._rescoring_check.setToolTip('Use a separate function for final pose scoring and ranking.')
+        self._rescoring_label = QLabel('Rescoring Function:')
+        self._rescoring_combo = QComboBox()
+        self._rescoring_combo.addItems(docking.scoring_options(docking.DEFAULT_ENGINE))
+        self._rescoring_combo.setToolTip(self._scoring_combo.toolTip())
+        for widget in (self._rescoring_label, self._rescoring_combo):
+            widget.setEnabled(False)
+            self._rescoring_check.toggled.connect(widget.setEnabled)
+        for widget in (self._rescoring_check, self._rescoring_label, self._rescoring_combo):
+            rescore_layout.addWidget(widget)
+        rescore_layout.addStretch()
+        backend_layout.addLayout(rescore_layout)
         layout.addWidget(self._backend_options)
         self._gradient_note = QLabel()
         self._gradient_note.setTextFormat(Qt.PlainText)
@@ -519,6 +535,8 @@ class DockingTab(QWidget):
                                       local_optimizer=self._local_optimizer_combo.currentData(),
                                       search_steps=int(self._search_steps_input.text()),
                                       device=self._device_combo.currentData())
+                if self._rescoring_check.isChecked():
+                    backend_params['rescoring'] = self._rescoring_combo.currentText()
                 if for_server:
                     backend_params['server_job'] = True
                 if optimizer == 'pso':

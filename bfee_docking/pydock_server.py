@@ -10,7 +10,7 @@ import tempfile
 from uuid import uuid4
 
 from . import flexible_pose
-from ._pydock_server_run import FORMAT, digest, read_index, receipt
+from ._pydock_server_run import FORMAT, digest, package_format, read_index, receipt
 
 
 def generate(job):
@@ -25,8 +25,9 @@ def generate(job):
         (worker / '__init__.py').touch()
         for filename in ('_pydock_server_run.py', '_pydock_worker.py', 'flexible_pose.py'):
             shutil.copyfile(Path(__file__).with_name(filename), worker / filename)
-        config = dict(format=FORMAT, engine='pydock', job_id=uuid4().hex, receptor_sha256=digest(receptor),
+        config = dict(engine='pydock', job_id=uuid4().hex, receptor_sha256=digest(receptor),
                       **job._pydock_settings(*job._docking_range, job._energy_range))
+        config['format'] = package_format(config)
         (root / 'docking_config.json').write_text(json.dumps(config, indent=2, allow_nan=False), encoding='utf-8')
         with (root / 'index.csv').open('w', newline='', encoding='utf-8') as stream:
             index = csv.writer(stream)
@@ -82,7 +83,9 @@ def load(job, directory):
     root = Path(directory).resolve()
     cfg_path = root / 'docking_config.json'
     config = json.loads(cfg_path.read_text(encoding='utf-8'))
-    if config.get('engine') != 'pydock' or config.get('format') != FORMAT:
+    # Early rescoring builds used v2; an older v2 runner would ignore the field.
+    early_rescore = config.get('format') == FORMAT and config.get('rescoring') is not None
+    if config.get('engine') != 'pydock' or (not early_rescore and config.get('format') != package_format(config)):
         raise ValueError('Unsupported BFEE-Docking-Backend package. Generate a new package and rerun the server job.')
     receptor = root / 'receptor.pdbqt'
     if digest(receptor) != config['receptor_sha256'] or digest(job._protein_pdbqt) != config['receptor_sha256']:
@@ -112,6 +115,11 @@ def load(job, directory):
             completed = receipt(package, name, poses, sides)
             if json.loads(done.read_text(encoding='utf-8')) != completed:
                 raise ValueError(f'The files for {name} do not match the completed server job.')
+            if early_rescore:
+                with log.open(encoding='utf-8', errors='replace') as stream:
+                    expected = f"Final rescoring: {config['rescoring']}"
+                    if not any(line.rstrip('\r\n') == expected for line in stream):
+                        raise ValueError(f'{log.name} does not confirm the configured rescoring function.')
             scores = job._pydock_pose_affinities(poses)
             if len(scores) > config['num_modes']:
                 raise ValueError(f'Too many poses in {poses.name}.')
@@ -127,6 +135,7 @@ def load(job, directory):
         results.append(result)
     job._flexible_residues = flex
     job._scoring = config['scoring']
+    job._rescoring = config.get('rescoring')
     job._docking_results = results
     job._affinity_results = [result['affinities'] for result in results]
     job._last_docking_type = next((result['type'] for result in results if result['success']), None)

@@ -107,7 +107,7 @@ class Docking:
         cnn_scoring: str = "rescore",
         *, global_optimizer: str = "monte_carlo", local_optimizer: str | None = "bfgs",
         search_steps: int = DEFAULT_SEARCH_STEPS, device: str = 'cpu', niches: int | None = None,
-        server_job: bool = False,
+        server_job: bool = False, rescoring: str | None = None,
     ):
         """
         Initialize the Docking class.
@@ -140,6 +140,7 @@ class Docking:
             search_steps: Number of global search rounds (PyDock only, default: 24).
             device: 'cpu' or 'cuda' for PyDock. 'cuda' uses the compatible GPU with the most total memory.
             niches: Requested sub-swarms for PyDock PSO. None preserves the backend default.
+            rescoring: Optional PyDock scorer for final pose scoring and ranking.
         
         Raises:
             FileNotFoundError: If protein PDBQT file doesn't exist.
@@ -171,6 +172,12 @@ class Docking:
             raise ValueError(f"engine must be one of {DOCKING_ENGINES}, got '{engine}'")
         self._engine = engine
         self._server_job = server_job
+        if rescoring is not None:
+            if engine != DEFAULT_ENGINE:
+                raise ValueError('Rescoring is only supported with BFEE-Docking-Backend.')
+            if not server_job:
+                _check_backend_choice('scorers', (*PYDOCK_SCORERS, 'default'), rescoring)
+        self._rescoring = rescoring
 
         # Validate and store scoring function based on engine
         if engine == DEFAULT_ENGINE:
@@ -562,11 +569,14 @@ class Docking:
             }
     
     def _pydock_settings(self, center, size, energy_range):
-        return dict(docking_range=[[float(v) for v in vector] for vector in (center, size)],
-                    flexible_residues=self._flexible_residues, scoring=self._scoring,
-                    exhaustiveness=self._exhaustiveness, num_modes=self._num_modes,
-                    energy_range=energy_range, search_steps=self._search_steps, device=self._device,
-                    global_optimizer=self._global_optimizer, local_optimizer=self._local_optimizer, niches=self._niches)
+        settings = dict(docking_range=[[float(v) for v in vector] for vector in (center, size)],
+                        flexible_residues=self._flexible_residues, scoring=self._scoring,
+                        exhaustiveness=self._exhaustiveness, num_modes=self._num_modes,
+                        energy_range=energy_range, search_steps=self._search_steps, device=self._device,
+                        global_optimizer=self._global_optimizer, local_optimizer=self._local_optimizer, niches=self._niches)
+        if self._rescoring is not None:
+            settings['rescoring'] = self._rescoring
+        return settings
 
     def generate_pydock_job_package(self):
         if self._engine != DEFAULT_ENGINE:
@@ -880,7 +890,7 @@ class Docking:
     
     def get_score_unit(self) -> str | None:
         # Match PyDock's VINA_NAMES without loading the backend into Qt.
-        if self._engine == DEFAULT_ENGINE and self._scoring not in (*PYDOCK_SCORERS, 'default'):
+        if self._engine == DEFAULT_ENGINE and (self._rescoring or self._scoring) not in (*PYDOCK_SCORERS, 'default'):
             return None
         return 'kcal/mol'
 

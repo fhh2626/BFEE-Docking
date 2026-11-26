@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 from pathlib import Path
 import shutil
@@ -68,6 +69,65 @@ class PyDockBackendTests(unittest.TestCase):
         tab._engine_combo.setCurrentText('vina-classic')
         self.assertFalse(tab._scoring_combo.isEnabled())
         self.assertFalse(tab._flexible_residues_input.isEnabled())
+
+    def test_server_format_and_imported_units_follow_final_scorer(self):
+        from bfee_docking._pydock_server_run import digest, receipt
+
+        for search, final, version, unit in [('vinardo', None, 2, 'kcal/mol'),
+                                              ('vina', 'server-plugin', 3, None),
+                                              ('server-plugin', 'vinardo', 3, 'kcal/mol')]:
+            with self.subTest(search=search, final=final):
+                root = Path(self.docking(server_job=True, scoring=search, rescoring=final).generate_pydock_job_package())
+                config_path = root / 'docking_config.json'
+                cfg = json.loads(config_path.read_text())
+                self.assertEqual(cfg['format'], f'bfee-pydock-{version}')
+                self.assertEqual('rescoring' in cfg, final is not None)
+                out = root / 'results'
+                out.mkdir()
+                ligand = 'ligand_0001'
+                pose = out / f'{ligand}_out.pdbqt'
+                pose.write_text(pose_model(1, 17.25, self.atom))
+                (out / f'{ligand}_log.txt').write_text('test log')
+                (out / f'{ligand}.done').write_text(json.dumps(receipt(
+                    [digest(config_path), digest(root / 'index.csv')], f'{ligand}.pdbqt', pose, None)))
+                reader = self.docking(server_job=True)
+                result, = reader.load_pydock_results(root)
+                self.assertTrue(result['success'], result)
+                self.assertEqual(reader.get_score_unit(), unit)
+                if final == 'server-plugin':
+                    # An interim v2 package is ambiguous: old runners ignored rescoring.
+                    config_path.write_text(json.dumps(dict(cfg, format='bfee-pydock-2')))
+                    (out / f'{ligand}.done').write_text(json.dumps(receipt(
+                        [digest(config_path), digest(root / 'index.csv')], f'{ligand}.pdbqt', pose, None)))
+                    result, = reader.load_pydock_results(root)
+                    self.assertFalse(result['success'])
+                    self.assertIn('does not confirm', result['error'])
+                    (out / f'{ligand}_log.txt').write_text(f'Final rescoring: {final}\n')
+                    result, = reader.load_pydock_results(root)
+                    self.assertTrue(result['success'], result)
+                    self.assertIsNone(reader.get_score_unit())
+
+    def test_optional_backend_rescoring_controls(self):
+        tab = DockingTab(SimpleNamespace(_docking_worker=None))
+        self.addCleanup(tab.close)
+        self.assertFalse(tab._rescoring_check.isChecked())
+        self.assertFalse(tab._rescoring_combo.isEnabled())
+        self.assertFalse(tab._rescoring_label.isEnabled())
+        tab._rescoring_check.click()
+        self.assertTrue(tab._rescoring_combo.isEnabled())
+        self.assertEqual(tab._rescoring_combo.findText('default'), -1)
+        self.assertEqual([tab._rescoring_combo.itemText(i) for i in range(tab._rescoring_combo.count())],
+                         list(docking_module.scoring_options(DEFAULT_ENGINE)))
+        tab._rescoring_combo.setCurrentText('vinardo')
+        self.assertEqual(tab._scoring_combo.currentText(), 'vina')
+        tab._engine_combo.setCurrentText('gnina')
+        self.assertFalse(tab._rescoring_check.isEnabled())
+        self.assertFalse(tab._rescoring_combo.isEnabled())
+        tab._engine_combo.setCurrentIndex(tab._engine_combo.findData(DEFAULT_ENGINE))
+        self.assertTrue(tab._rescoring_combo.isEnabled())
+        self.assertEqual(tab._rescoring_combo.currentText(), 'vinardo')
+        tab._rescoring_check.click()
+        self.assertFalse(tab._rescoring_combo.isEnabled())
 
     def test_engine_round_trips_restore_valid_scoring_and_optimizer_controls(self):
         tab = DockingTab(SimpleNamespace(_docking_worker=None))
@@ -381,7 +441,7 @@ class PyDockBackendTests(unittest.TestCase):
         meta.mkdir(parents=True)
         (meta / 'METADATA').write_text('Metadata-Version: 2.1\nName: probe-demo\nVersion: 1.0\n')
         (meta / 'entry_points.txt').write_text(
-            '[pydock.scorers]\ngradless = probe_demo:factory\nbroken = broken_probe:factory\n')
+            '[pydock.scorers]\ngradless = probe_demo:factory\n-rank = probe_demo:rank\nbroken = broken_probe:factory\n')
         (site / 'broken_probe.py').write_text(
             'import atexit, sys\natexit.register(lambda: print("cleanup noise", file=sys.stderr))\n'
             'raise RuntimeError("<b>capacité 检查</b>" + "X" * 1000)\n', encoding='utf-8')
@@ -393,7 +453,9 @@ class PyDockBackendTests(unittest.TestCase):
             'class Score(ScoringModel):\n'
             '    supports_gradients = False\n'
             '    def forward(self, batch): return batch.coords.detach().square().sum((-1, -2))\n'
-            'def factory(system): return Score()\nfactory.supports_gradients = False\n')
+            'def factory(system): return Score()\nfactory.supports_gradients = False\n'
+            'class Rank(Score):\n    def forward(self, batch): return batch.coords.new_full((len(batch.coords),), 17.25)\n'
+            'def rank(system): return Rank()\nrank.supports_gradients = False\n')
         window = SimpleNamespace(_output_directory=self.output, _protein_parser=Mock(), _docking_worker=None,
                                  _ligand_pdbqt_files=[self.ligand], _ligand_smiles_list=['C'], _results_tab=Mock())
         window._protein_parser.get_generated_pdbqt_path.return_value = self.receptor
@@ -405,6 +467,23 @@ class PyDockBackendTests(unittest.TestCase):
             tab = DockingTab(window)
             self.addCleanup(self.destroy_probe_tab, tab)
             tab._global_optimizer_combo.setCurrentText('Monte Carlo')
+            tab._exhaustiveness_input.setText('2')
+            tab._search_steps_input.setText('3')
+            tab._rescoring_check.click()
+            tab._rescoring_combo.setCurrentText('-rank')
+            self.assertFalse(tab._gradient_probes)
+            self.assertEqual(tab._global_optimizer_combo.currentData(), 'monte_carlo')
+            self.assertEqual(tab._local_optimizer_combo.currentData(), 'bfgs')
+            with patch('bfee_docking.tabs.docking_tab.DockingWorker.start'):
+                tab._start_docking_btn.click()
+            instance = window._docking_worker.docking_instance
+            rescored, = instance.run_docking()
+            self.assertTrue(rescored['success'], rescored)
+            self.assertEqual(set(rescored['affinities']), {17.25})
+            self.assertIsNone(instance.get_score_unit())
+            self.assertIn('Final rescoring: -rank', rescored['stdout'])
+            tab._on_local_worker_stopped()
+            tab._rescoring_check.click()
             tab._scoring_combo.setCurrentText('gradless')
             self.assertFalse(tab._start_docking_btn.isEnabled())
             self.wait_for_probes(tab)
@@ -528,6 +607,7 @@ class PyDockBackendTests(unittest.TestCase):
             self.assertIn('--center_x=-1e-05', cmd)
             self.assertEqual(float(next(arg.split('=', 1)[1] for arg in cmd if arg.startswith('--size_z='))), 6)
             self.assertNotIn('--flexres', cmd)
+            self.assertFalse(any(arg.startswith('--rescoring') for arg in cmd))
             second = pdbqt_atom(1, 'C1', (2, 1, 0))
             Path(cmd[cmd.index('--out') + 1]).write_text(
                 pose_model(1, -4.25, self.atom) + pose_model(2, -3.5, second), encoding='ascii'

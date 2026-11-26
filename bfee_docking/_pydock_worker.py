@@ -51,6 +51,7 @@ def main(argv=None):
         for axis in "xyz":
             parser.add_argument(f"--{prefix}_{axis}", type=float, required=True)
     parser.add_argument("--scoring", required=True)
+    parser.add_argument("--rescoring")
     parser.add_argument("--device", choices=('cpu', 'cuda'), required=True)
     parser.add_argument("--global_optimizer", required=True)
     parser.add_argument("--local_optimizer")
@@ -87,7 +88,13 @@ def main(argv=None):
             global_optimizer = PSOOptimizer(niches=args.niches)
         except TypeError as exc:
             raise RuntimeError('This PyDock version does not support PSO Sub-swarms. Update BFEE-Docking-Backend.') from exc
-    config = DockingConfig(scoring=args.scoring, exhaustiveness=args.exhaustiveness,
+    extra = {}
+    if args.rescoring is not None:
+        from inspect import signature
+        if 'rescoring' not in signature(DockingConfig).parameters:
+            raise RuntimeError('Update BFEE-Docking-Backend to a version that supports rescoring.')
+        extra['rescoring'] = args.rescoring
+    config = DockingConfig(**extra, scoring=args.scoring, exhaustiveness=args.exhaustiveness,
                            num_modes=args.num_modes, energy_range=args.energy_range, search_steps=args.search_steps,
                            global_optimizer=global_optimizer, refine=refine,
                            # DockingConfig validates the name even if no local optimizer is constructed.
@@ -108,6 +115,8 @@ def main(argv=None):
     report.info("Scoring: %s | Global optimizer: %s | Local optimizer: %s | Search steps: %d",
                 config.scoring, args.global_optimizer, args.local_optimizer if refine else '(none)',
                 config.search_steps)
+    if args.rescoring is not None:
+        report.info('Final rescoring: %s', args.rescoring)
     if args.niches is not None:
         report.info('PSO sub-swarms: %d requested', args.niches)
     if receptor.skipped:
