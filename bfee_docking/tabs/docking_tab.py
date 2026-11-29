@@ -9,10 +9,13 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QCheckBox,
     QGroupBox, QDoubleSpinBox, QComboBox, QProgressBar, QFileDialog, QMessageBox, QSizePolicy
 )
-from PySide6.QtCore import QCoreApplication, QLocale, QProcess, QProcessEnvironment, QSignalBlocker, QThread, QTimer, Qt, Signal
+from PySide6.QtCore import QObject, QCoreApplication, QLocale, QProcess, QProcessEnvironment, QSignalBlocker, QThread, QTimer, Qt, Signal, Slot
 
 from .. import docking
-from ..optimizer_policy import DEFAULT_GLOBAL, FALLBACK_GLOBAL, GUI_GLOBAL_CAPABILITIES, GlobalCapabilities
+from ..optimizer_policy import (
+    CAPABILITY_PROBE_SCRIPT, DEFAULT_GLOBAL, FALLBACK_GLOBAL, GLOBAL_REGISTRY_PROBE,
+    GUI_GLOBAL_CAPABILITIES, GlobalCapabilities,
+)
 
 _SERVER_ONLY = frozenset(('DSDP', 'gnina'))
 _SERVER_CAPABLE = _SERVER_ONLY | {docking.DEFAULT_ENGINE}
@@ -37,26 +40,13 @@ def _positive_int_edit():
 
 
 _GRADIENT_PROBE_TIMEOUT_MS = 30000
-# Reserve the IPC pipe before importing plugin code. Ordinary plugin output,
-# including native stdout and shutdown messages, never enters the JSON response.
-_CAPABILITY_PROBE_SCRIPT = '''\
-import json, os, sys
-with os.fdopen(os.dup(1), 'w', encoding='ascii') as reply:
-    with open(os.devnull, 'w') as discard:
-        os.dup2(discard.fileno(), 1)
-    try:
-        %s
-    except (Exception, SystemExit) as exc:
-        answer = f'{type(exc).__name__}: {exc}'[:240]
-    json.dump(answer, reply)
-'''
-_GRADIENT_PROBE_SCRIPT = _CAPABILITY_PROBE_SCRIPT % (
+_GRADIENT_PROBE_SCRIPT = CAPABILITY_PROBE_SCRIPT % (
     'from pydock.scoring import scoring_supports_gradients\n'
     '        answer = scoring_supports_gradients(sys.argv[1])')
-_OPTIMIZER_PROBE_SCRIPT = _CAPABILITY_PROBE_SCRIPT % (
+_OPTIMIZER_PROBE_SCRIPT = CAPABILITY_PROBE_SCRIPT % (
     'from dataclasses import asdict\n'
-    '        from bfee_docking.optimizer_policy import build_global\n'
-    '        answer = asdict(build_global(sys.argv[1])[1])')
+    '        from bfee_docking.optimizer_policy import describe_gui_global\n'
+    '        answer = asdict(describe_gui_global(sys.argv[1]))')
 
 
 def _stop_gradient_probes(probes):
@@ -66,6 +56,25 @@ def _stop_gradient_probes(probes):
         process.close()  # Kill and reap before Qt destroys the object or stops its event loop.
         process.deleteLater()
     probes.clear()
+
+
+class _GlobalRegistryDiscovery(QObject):
+    ready = Signal()
+
+    def __init__(self, app):
+        super().__init__(app)
+        self._probes = probes = {}
+        self.destroyed.connect(lambda: _stop_gradient_probes(probes))
+        app.aboutToQuit.connect(self.stop)
+        DockingTab._start_backend_probe(self, self._probes, ('registry', None), GLOBAL_REGISTRY_PROBE, self._complete)
+
+    def _complete(self, answer, reason):
+        if docking.set_global_optimizer_catalog(answer):
+            self.ready.emit()
+
+    @Slot()
+    def stop(self):
+        _stop_gradient_probes(self._probes)
 
 
 class DockingWorker(QThread):
@@ -109,12 +118,14 @@ class DockingTab(QWidget):
         self._gradient_probes = probes = {}
         self.destroyed.connect(lambda: _stop_gradient_probes(probes))
         QCoreApplication.instance().aboutToQuit.connect(self._on_app_quit)
-        self._global_capabilities = GUI_GLOBAL_CAPABILITIES.copy()
+        self._has_backend = all(importlib.util.find_spec(name) is not None for name in ('pydock', 'torch'))
+        self._global_capabilities = {} if self._has_backend else GUI_GLOBAL_CAPABILITIES.copy()
         self._preferred_global = DEFAULT_GLOBAL
         self._preferred_local = GUI_GLOBAL_CAPABILITIES[DEFAULT_GLOBAL].default_local_optimizer
         self._scorer_ready = True
         self._setup_ui()
-        
+        self._discover_global_optimizers()
+
     def _setup_ui(self):
         main_layout = QVBoxLayout(self)
         
@@ -127,7 +138,8 @@ class DockingTab(QWidget):
         row1_layout = QHBoxLayout()
         row1_layout.addStretch()
         
-        row1_layout.addWidget(QLabel("Exhaustiveness:"))
+        self._exhaustiveness_label = QLabel("Exhaustiveness:")
+        row1_layout.addWidget(self._exhaustiveness_label)
         self._exhaustiveness_input = _positive_int_edit()
         row1_layout.addWidget(self._exhaustiveness_input)
         
@@ -187,21 +199,16 @@ class DockingTab(QWidget):
         opt_layout.addWidget(QLabel("BFEE-Docking Backend Options:"))
         opt_layout.addWidget(QLabel("Global Optimization:"))
         self._global_optimizer_combo = QComboBox()
-        labels = {'pso': 'PSO', 'monte_carlo': 'Monte Carlo', 'bfgs': 'BFGS'}
-        for name in docking.backend_options('global_optimizers', docking.PYDOCK_GLOBAL_OPTIMIZERS):
-            label = labels[name] if name in docking.PYDOCK_GLOBAL_OPTIMIZERS else f'{name} (plugin)'
-            self._global_optimizer_combo.addItem(label, name)
-        self._global_optimizer_combo.setCurrentIndex(self._global_optimizer_combo.findData(self._preferred_global))
+        self._populate_global_optimizers()
         opt_layout.addWidget(self._global_optimizer_combo)
         opt_layout.addWidget(QLabel("Local Optimization:"))
         self._local_optimizer_combo = QComboBox()
         self._local_optimizer_labels = {
-            name: labels.get(name, f'{name} (plugin)')
+            name: 'BFGS' if name == 'bfgs' else f'{name} (plugin)'
             for name in docking.backend_options('local_optimizers', docking.PYDOCK_LOCAL_OPTIMIZERS)
         }
         for combo, group, builtins in (
             (self._scoring_combo, 'scorers', (*docking.PYDOCK_SCORERS, 'default')),
-            (self._global_optimizer_combo, 'global_optimizers', docking.PYDOCK_GLOBAL_OPTIMIZERS),
             (self._local_optimizer_combo, 'local_optimizers', docking.PYDOCK_LOCAL_OPTIMIZERS),
         ):
             excluded = docking.ambiguous_backend_plugins(group, builtins)
@@ -212,7 +219,8 @@ class DockingTab(QWidget):
 
         steps_layout = QHBoxLayout()
         steps_layout.addStretch()
-        steps_layout.addWidget(QLabel("Search Steps:"))
+        self._search_steps_label = QLabel("Search Steps:")
+        steps_layout.addWidget(self._search_steps_label)
         self._search_steps_input = _positive_int_edit()
         self._search_steps_input.setToolTip("Search iteration budget for the selected global optimizer.")
         steps_layout.addWidget(self._search_steps_input)
@@ -305,6 +313,38 @@ class DockingTab(QWidget):
         self._local_optimizer_combo.currentIndexChanged.connect(self._on_local_optimizer_changed)
         self._on_engine_changed()
 
+    def _populate_global_optimizers(self):
+        combo = self._global_optimizer_combo
+        builtins = docking.pydock_global_builtins()
+        labels = {'pso': 'PSO', 'monte_carlo': 'Monte Carlo'}
+        previous = combo.currentData() or self._preferred_global
+        with QSignalBlocker(combo):
+            combo.clear()
+            for name in docking.backend_options('global_optimizers', builtins):
+                label = labels.get(name, name) if name in builtins else f'{name} (plugin)'
+                combo.addItem(label, name)
+            index = combo.findData(previous)
+            combo.setCurrentIndex(index if index >= 0 else 0)
+        if combo.findData(self._preferred_global) < 0:
+            self._preferred_global = combo.currentData()
+        excluded = docking.ambiguous_backend_plugins('global_optimizers', builtins)
+        combo.setToolTip('Unavailable (multiple installed PyDock providers): ' + ', '.join(excluded) if excluded else '')
+
+    def _discover_global_optimizers(self):
+        if docking.has_global_optimizer_catalog() or not self._has_backend:
+            return
+
+        app = QCoreApplication.instance()
+        discovery = getattr(app, '_bfee_global_registry_discovery', None)
+        if discovery is None:
+            discovery = app._bfee_global_registry_discovery = _GlobalRegistryDiscovery(app)
+        discovery.ready.connect(self._on_global_registry_ready)
+
+    @Slot()
+    def _on_global_registry_ready(self):
+        self._populate_global_optimizers()
+        self._refresh_scorer()
+
     def _on_global_optimizer_changed(self):
         self._preferred_global = self._global_optimizer_combo.currentData()
         self._refresh_scorer()
@@ -314,22 +354,38 @@ class DockingTab(QWidget):
         self._preferred_local = self._local_optimizer_combo.currentData()
         self._refresh_scorer()
 
+    def _search_fields(self):
+        return (
+            ('exhaustiveness', self._exhaustiveness_label, self._exhaustiveness_input),
+            ('search_steps', self._search_steps_label, self._search_steps_input),
+            ('niches', self._sub_swarms_label, self._sub_swarms_input),
+        )
+
+    def _search_parameters(self, engine, optimizer):
+        if engine != docking.DEFAULT_ENGINE:
+            return ('exhaustiveness',)
+        caps = self._global_capabilities.get(optimizer)
+        return (caps.supported_search_parameters or ()) if caps is not None else ()
+
     def _update_search_profile(self):
         engine = self._engine_combo.currentData()
         optimizer = self._global_optimizer_combo.currentData() if engine == docking.DEFAULT_ENGINE else None
         key = (engine, optimizer)
-        is_pso = key == (docking.DEFAULT_ENGINE, 'pso')
-        # A pending gradient probe can still switch the optimizer and its preset.
-        self._exhaustiveness_input.setEnabled(self._scorer_ready)
-        self._search_steps_input.setEnabled(self._scorer_ready and engine == docking.DEFAULT_ENGINE)
-        self._sub_swarms_input.setEnabled(self._scorer_ready and is_pso)
-        self._sub_swarms_label.setEnabled(self._scorer_ready and is_pso)
+        caps = self._global_capabilities.get(optimizer)
+        parameters = self._search_parameters(engine, optimizer)
+        fields = self._search_fields()
+        # A pending capability probe can still switch the optimizer and its preset.
+        for name, label, field in fields:
+            enabled = self._scorer_ready and name in parameters
+            label.setEnabled(enabled)
+            field.setEnabled(enabled)
         if self._scorer_ready and key != self._search_profile:
             self._search_profile = key
             exhaustiveness, steps, niches = _SEARCH_PROFILES.get(key, _DEFAULT_SEARCH_PROFILE)
-            self._exhaustiveness_input.setText(str(exhaustiveness))
-            self._search_steps_input.setText(str(steps))
-            self._sub_swarms_input.setText(str(niches))
+            if 'niches' in parameters and key not in _SEARCH_PROFILES:
+                niches = caps.default_niches
+            for (name, _, field), value in zip(fields, (exhaustiveness, steps, niches)):
+                field.setText(str(value) if name in parameters else '')
 
     def _on_app_quit(self):
         _stop_gradient_probes(self._gradient_probes)
@@ -344,6 +400,11 @@ class DockingTab(QWidget):
                 target = ('scorer', scorer)
             elif self._preferred_global not in self._global_capabilities:
                 target = ('optimizer', self._preferred_global)
+            elif (not self._global_capabilities[self._preferred_global].local_choices(
+                      has_gradients, self._local_optimizer_labels)
+                  and FALLBACK_GLOBAL not in self._global_capabilities
+                  and self._global_optimizer_combo.findData(FALLBACK_GLOBAL) >= 0):
+                target = ('optimizer', FALLBACK_GLOBAL)
         probes = self._gradient_probes
         for process, pending in list(probes.items()):
             if pending is not None and pending != target:
@@ -357,9 +418,27 @@ class DockingTab(QWidget):
         self._apply_compatibility(None, f'Checking {check} for {name}…', allow_global=kind == 'optimizer')
         if target in probes.values():
             return
-        # Plugins may import Torch or native dependencies. Keep them off the UI thread
-        # and out of the GUI process, using the same Python environment as docking.
-        process = QProcess(self)
+        def completed(answer, reason):
+            if kind == 'scorer' and isinstance(answer, bool):
+                self._gradient_cache[name] = answer
+            elif kind == 'optimizer' and isinstance(answer, dict):
+                try:
+                    self._global_capabilities[name] = GlobalCapabilities(**answer)
+                except (TypeError, ValueError) as exc:
+                    reason = str(exc)
+            if (name not in (self._gradient_cache if kind == 'scorer' else self._global_capabilities)):
+                self._apply_compatibility(None, f'Cannot check {check} for {name}: {reason or "No valid capability response."}',
+                                          allow_global=kind == 'optimizer')
+            else:
+                self._refresh_scorer()
+
+        script = _GRADIENT_PROBE_SCRIPT if kind == 'scorer' else _OPTIMIZER_PROBE_SCRIPT
+        self._start_backend_probe(self, probes, target, script, completed)
+
+    @staticmethod
+    def _start_backend_probe(owner, probes, target, script, completed):
+        # Keep backend imports off the UI thread and out of the GUI process.
+        process = QProcess(owner)
         probes[process] = target
         process.setStandardErrorFile(QProcess.nullDevice())
         environment = QProcessEnvironment.systemEnvironment()
@@ -369,19 +448,12 @@ class DockingTab(QWidget):
         timer.setSingleShot(True)
         timed_out = False
 
-        def finish(supported, reason=''):
+        def finish(answer, reason=''):
             active = probes.pop(process, None) == target
             timer.stop()
             process.deleteLater()
-            if not active:
-                return
-            if supported is None:
-                self._apply_compatibility(None, f'Cannot check {check} for {name}: {reason}',
-                                          allow_global=kind == 'optimizer')
-            else:
-                cache = self._gradient_cache if kind == 'scorer' else self._global_capabilities
-                cache[name] = supported
-                self._refresh_scorer()
+            if active:
+                completed(answer, reason)
 
         def finished(code, status):
             if timed_out:
@@ -394,17 +466,7 @@ class DockingTab(QWidget):
             if isinstance(answer, str):
                 finish(None, answer[:240])
             elif status == QProcess.NormalExit and code == 0:
-                if kind == 'scorer' and isinstance(answer, bool):
-                    finish(answer)
-                elif kind == 'optimizer' and isinstance(answer, dict):
-                    try:
-                        capability = GlobalCapabilities(**answer)
-                    except (TypeError, ValueError) as exc:
-                        finish(None, str(exc))
-                    else:
-                        finish(capability)
-                else:
-                    finish(None, 'No valid capability response.')
+                finish(answer)
             else:
                 finish(None, f'No valid capability response (exit code {code}).')
 
@@ -422,8 +484,7 @@ class DockingTab(QWidget):
         process.errorOccurred.connect(lambda err: finish(None, process.errorString()) if err == QProcess.FailedToStart else None)
         timer.timeout.connect(timeout)
         timer.start(_GRADIENT_PROBE_TIMEOUT_MS)
-        script = _GRADIENT_PROBE_SCRIPT if kind == 'scorer' else _OPTIMIZER_PROBE_SCRIPT
-        process.start(sys.executable, ['-c', script, name])
+        process.start(sys.executable, ['-c', script, *([target[1]] if target[1] is not None else [])])
 
     def _apply_compatibility(self, has_gradients, note='', *, allow_global=False):
         global_combo, local_combo = self._global_optimizer_combo, self._local_optimizer_combo
@@ -433,7 +494,10 @@ class DockingTab(QWidget):
                        for name, caps in self._global_capabilities.items()}
             wanted = self._preferred_global
             effective = wanted if choices[wanted] else FALLBACK_GLOBAL
-            allowed = choices[effective]
+            allowed = choices.get(effective, ())
+            if global_combo.findData(effective) < 0 or not allowed:
+                self._apply_compatibility(None, 'No compatible fallback optimizer is available.', allow_global=True)
+                return
             local = self._global_capabilities[effective].choose_local(self._preferred_local, allowed)
             # Under a compatible scorer, keep only preferences supported by the chosen algorithm.
             if has_gradients and effective == wanted:
@@ -566,31 +630,30 @@ class DockingTab(QWidget):
             
             scoring = self._scoring_combo.currentText()
             optimizer = self._global_optimizer_combo.currentData() if engine == docking.DEFAULT_ENGINE else None
-            fields = [('Exhaustiveness', self._exhaustiveness_input)]
-            if engine == docking.DEFAULT_ENGINE:
-                fields.append(('Search Steps', self._search_steps_input))
-                if optimizer == 'pso':
-                    fields.append(('Sub-swarms', self._sub_swarms_input))
-            for label, field in fields:
+            parameters = self._search_parameters(engine, optimizer)
+            overrides = {}
+            for name, label, field in self._search_fields():
+                if name not in parameters:
+                    continue
                 if not field.hasAcceptableInput():
-                    self.main_window._show_warning('Error', f'{label} must be a positive integer.')
+                    self.main_window._show_warning('Error', f'{label.text().rstrip(":")} must be a positive integer.')
                     field.setFocus()
                     return
-            exhaustiveness = int(self._exhaustiveness_input.text())
+                overrides[name] = int(field.text())
+            exhaustiveness = overrides.get('exhaustiveness')
             num_modes = int(self._num_modes_input.value())
             energy_range = self._energy_range_input.value()
             backend_params = {}
             if engine == docking.DEFAULT_ENGINE:
                 backend_params = dict(global_optimizer=optimizer,
                                       local_optimizer=self._local_optimizer_combo.currentData(),
-                                      search_steps=int(self._search_steps_input.text()),
+                                      search_steps=overrides.get('search_steps'),
+                                      niches=overrides.get('niches'),
                                       device=self._device_combo.currentData())
                 if self._rescoring_check.isChecked():
                     backend_params['rescoring'] = self._rescoring_combo.currentText()
                 if for_server:
                     backend_params['server_job'] = True
-                if optimizer == 'pso':
-                    backend_params['niches'] = int(self._sub_swarms_input.text())
 
             flexible_residues = ""
             if engine in docking.FLEXIBLE_ENGINES:
@@ -637,7 +700,7 @@ class DockingTab(QWidget):
             print("Docking object created")
             print(f"  Protein: {protein_pdbqt}")
             print(f"  Ligands: {len(self.main_window._ligand_pdbqt_files)}")
-            print(f"  Exhaustiveness: {exhaustiveness}")
+            print(f"  Exhaustiveness: {exhaustiveness if exhaustiveness is not None else 'backend default'}")
             print(f"  Num modes: {num_modes}")
             print(f"  Scoring: {scoring}")
             print(f"  Energy range: {energy_range}")

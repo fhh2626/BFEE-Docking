@@ -90,9 +90,25 @@ class PyDockBackendTests(unittest.TestCase):
                     self.assertTrue(result['success'], result)
                     self.assertIsNone(reader.get_score_unit())
 
+    def test_server_generation_without_local_torch(self):
+        window = SimpleNamespace(_output_directory=self.output, _protein_parser=Mock(), _docking_worker=None,
+                                 _ligand_pdbqt_files=[self.ligand], _ligand_smiles_list=['C'],
+                                 _show_warning=Mock(), _show_error=Mock(), _show_info=Mock())
+        window._protein_parser.get_generated_pdbqt_path.return_value = self.receptor
+        window._protein_parser.get_generated_docking_range.return_value = [[3, 0, 0], [6, 6, 6]]
+        with patch('bfee_docking.tabs.docking_tab.importlib.util.find_spec',
+                   side_effect=lambda name: Mock() if name == 'pydock' else None):
+            tab = DockingTab(window)
+            self.addCleanup(self.destroy_probe_tab, tab)
+            self.assertTrue(tab._generate_server_inputs_btn.isEnabled())
+            tab._generate_server_inputs_btn.click()
+        window._show_error.assert_not_called()
+        package, = self.output.glob('result/pydock_job-*')
+        self.assertTrue((package / 'docking_config.json').is_file())
+
     def test_optional_backend_rescoring_controls(self):
         tab = DockingTab(SimpleNamespace(_docking_worker=None))
-        self.addCleanup(tab.close)
+        self.addCleanup(self.destroy_probe_tab, tab)
         tab._scoring_combo.setCurrentText('vina')
         tab._rescoring_check.setChecked(False)
         self.assertFalse(tab._rescoring_combo.isEnabled())
@@ -113,9 +129,10 @@ class PyDockBackendTests(unittest.TestCase):
 
     def test_switching_methods_updates_search_profile_without_resetting_on_scorer_change(self):
         tab = DockingTab(SimpleNamespace(_docking_worker=None))
-        self.addCleanup(tab.close)
+        self.addCleanup(self.destroy_probe_tab, tab)
         tab._engine_combo.setCurrentIndex(tab._engine_combo.findData(DEFAULT_ENGINE))
         tab._global_optimizer_combo.setCurrentText('Monte Carlo')
+        self.wait_for_probes(tab)
         fields = (tab._exhaustiveness_input, tab._search_steps_input, tab._sub_swarms_input)
 
         def budget():
@@ -123,6 +140,7 @@ class PyDockBackendTests(unittest.TestCase):
 
         monte_carlo_budget = budget()
         tab._global_optimizer_combo.setCurrentText('PSO')
+        self.wait_for_probes(tab)
         self.assertEqual(tab._local_optimizer_combo.currentData(), 'bfgs')
         self.assertTrue(tab._sub_swarms_input.isEnabled())
         pso_budget = budget()
@@ -163,9 +181,10 @@ class PyDockBackendTests(unittest.TestCase):
         window._protein_parser.get_generated_pdbqt_path.return_value = self.receptor
         window._protein_parser.get_generated_docking_range.return_value = [[3, 0, 0], [6, 6, 6]]
         tab = DockingTab(window)
-        self.addCleanup(tab.close)
+        self.addCleanup(self.destroy_probe_tab, tab)
         tab._engine_combo.setCurrentIndex(tab._engine_combo.findData(DEFAULT_ENGINE))
         tab._global_optimizer_combo.setCurrentText('PSO')
+        self.wait_for_probes(tab)
         tab._local_optimizer_combo.setCurrentText('BFGS')
         tab._device_combo.setCurrentText('CPU')
         for field in (tab._search_steps_input, tab._sub_swarms_input):
@@ -239,11 +258,13 @@ class PyDockBackendTests(unittest.TestCase):
               patch('bfee_docking.tabs.docking_tab.DockingWorker.start'),
               patch('bfee_docking.docking.subprocess.run', side_effect=run_worker)):
             tab = DockingTab(window)
-            self.addCleanup(tab.close)
+            self.addCleanup(self.destroy_probe_tab, tab)
             tab._global_optimizer_combo.setCurrentText('PSO')
+            self.wait_for_probes(tab)
             self.assertGreaterEqual(tab._local_optimizer_combo.findData('None'), 0)
             # This optimizer's entry point also exists only in the mocked process.
-            tab._global_capabilities['-plugin'] = tab._global_capabilities['pso']
+            from bfee_docking.optimizer_policy import GlobalCapabilities
+            tab._global_capabilities['-plugin'] = GlobalCapabilities(False)
             # This test registers its plugin only in-process; the probe normally runs in another interpreter.
             tab._gradient_cache['-plugin'] = scorers.scoring_supports_gradients('-plugin')
             tab._scoring_combo.setCurrentText('-plugin')
@@ -267,6 +288,88 @@ class PyDockBackendTests(unittest.TestCase):
         global_opt.assert_called_once_with()
         self.assertEqual(scorer.call_count, 2)
 
+    @unittest.skipUnless(importlib.util.find_spec('pydock') and importlib.util.find_spec('torch'),
+                         'PyDock Torch is not installed')
+    def test_declared_search_parameters_control_gui_and_both_worker_paths(self):
+        from pydock import optimization
+        if not hasattr(optimization, 'describe_global_optimizer'):
+            self.skipTest('PyDock search parameter capabilities are not installed')
+        site = self.root / 'plugins'
+        meta = site / 'search_demo-1.0.dist-info'
+        meta.mkdir(parents=True)
+        (meta / 'METADATA').write_text('Metadata-Version: 2.1\nName: search-demo\nVersion: 1.0\n')
+        (meta / 'entry_points.txt').write_text(
+            '[pydock.global_optimizers]\n'
+            'niches-only = search_demo:NichesOnly\n'
+            'defaults-only = search_demo:DefaultsOnly\n'
+        )
+        (site / 'search_demo.py').write_text('''\
+from pydock.config import DockingConfig
+from pydock.optimization import GlobalOptimizer
+
+class DefaultsOnly(GlobalOptimizer):
+    uses_local_optimizer = False
+    supported_search_parameters = ()
+    niches = 5  # An internal parameter is not a GUI override.
+
+    def search(self, objective, context, *, local_optimizer):
+        assert context.exhaustiveness != 91
+        assert context.search_steps == DockingConfig().search_steps
+        return context.kinematics.initial(1)
+
+class NichesOnly(DefaultsOnly):
+    supported_search_parameters = ('niches',)
+
+    def with_niches(self, value):
+        configured = type(self)()
+        configured.niches = value
+        return configured
+
+    def search(self, objective, context, *, local_optimizer):
+        assert self.niches == 3
+        return super().search(objective, context, local_optimizer=local_optimizer)
+''')
+        window = SimpleNamespace(_output_directory=self.output, _protein_parser=Mock(), _docking_worker=None,
+                                 _ligand_pdbqt_files=[self.ligand], _ligand_smiles_list=['C'], _results_tab=Mock(),
+                                 _show_warning=Mock(), _show_error=Mock(), _show_info=Mock())
+        window._protein_parser.get_generated_pdbqt_path.return_value = self.receptor
+        window._protein_parser.get_generated_docking_range.return_value = [[3, 0, 0], [6, 6, 6]]
+        docking_module._backend_plugins.cache_clear()
+        self.addCleanup(docking_module._backend_plugins.cache_clear)
+        with patch.object(sys, 'path', [str(site), *sys.path]), patch.dict(os.environ, {'PYTHONPATH': str(site)}):
+            tab = DockingTab(window)
+            self.addCleanup(self.destroy_probe_tab, tab)
+            for name, overrides in (('niches-only', {'niches': 3}), ('defaults-only', {})):
+                with self.subTest(optimizer=name):
+                    tab._global_optimizer_combo.setCurrentIndex(tab._global_optimizer_combo.findData(name))
+                    self.wait_for_probes(tab)
+                    self.assertTrue(tab._start_docking_btn.isEnabled(), tab._gradient_note.text())
+                    tab._local_optimizer_combo.setCurrentIndex(tab._local_optimizer_combo.findData(None))
+                    for key, label, field in tab._search_fields():
+                        self.assertEqual(field.isEnabled(), key in overrides, key)
+                        self.assertEqual(label.isEnabled(), field.isEnabled(), key)
+                        field.setText(str(overrides.get(key, 91)))  # Stale values must be ignored.
+                    with patch('bfee_docking.tabs.docking_tab.DockingWorker.start'):
+                        tab._start_docking_btn.click()
+                    window._show_error.assert_not_called()
+                    job = window._docking_worker.docking_instance
+                    local, = job.run_docking()
+                    self.assertTrue(local['success'], local)
+                    tab._on_local_worker_stopped()
+                    old = set(self.output.glob('result/pydock_job-*'))
+                    tab._generate_server_inputs_btn.click()
+                    window._show_error.assert_not_called()
+                    package, = set(self.output.glob('result/pydock_job-*')) - old
+                    cfg = json.loads((package / 'docking_config.json').read_text())
+                    self.assertEqual({key: cfg[key] for key in ('exhaustiveness', 'search_steps', 'niches')
+                                      if key in cfg}, overrides)
+                    run = subprocess.run([sys.executable, '-m', 'bfee_job._pydock_server_run'], cwd=package,
+                                         capture_output=True, timeout=45)
+                    log = package / 'results/ligand_0001_log.txt'
+                    self.assertEqual(run.returncode, 0, log.read_text(encoding='utf-8'))
+                    imported, = job.load_pydock_results(package)
+                    self.assertTrue(imported['success'], imported)
+
     def wait_for_probes(self, tab):
         deadline = time.monotonic() + 35
         while tab._gradient_probes and time.monotonic() < deadline:
@@ -279,6 +382,7 @@ class PyDockBackendTests(unittest.TestCase):
                 ('vina', *scorers) if engine == DEFAULT_ENGINE else get_options(engine))):
             tab = DockingTab(SimpleNamespace(_docking_worker=None))
         self.addCleanup(self.destroy_probe_tab, tab)
+        self.wait_for_probes(tab)
         return tab
 
     @staticmethod
@@ -316,6 +420,7 @@ class PyDockBackendTests(unittest.TestCase):
     def test_probe_blocks_edits_until_search_profile_is_known(self):
         tab = self.make_probe_tab('probe')
         tab._global_optimizer_combo.setCurrentText('Monte Carlo')
+        self.wait_for_probes(tab)
         tab._exhaustiveness_input.setText('9')
         with patch('bfee_docking.tabs.docking_tab._GRADIENT_PROBE_SCRIPT', 'print("false")'):
             tab._scoring_combo.setCurrentText('probe')
@@ -417,6 +522,21 @@ class PyDockBackendTests(unittest.TestCase):
                 self.assertFalse(tab._start_docking_btn.isEnabled())
                 tab._scoring_combo.setCurrentText('vina')
 
+    def test_registry_probe_reaped_when_owner_destroyed_before_app_quit(self):
+        from bfee_docking.tabs import docking_tab
+
+        with patch.object(docking_tab, 'GLOBAL_REGISTRY_PROBE', 'import time; time.sleep(60)'):
+            discovery = docking_tab._GlobalRegistryDiscovery(self.app)
+        self.addCleanup(self.destroy_probe_tab, discovery)
+        process, = discovery._probes
+        self.assertTrue(process.waitForStarted(5000))
+        states = []
+        discovery.destroyed.connect(lambda: states.append(process.state()))
+        with patch.object(sys, 'excepthook') as excepthook:
+            self.destroy_probe_tab(discovery)
+            excepthook.assert_not_called()
+        self.assertEqual(states, [QProcess.NotRunning])
+
     def test_live_probe_is_reaped_on_tab_destruction_and_app_quit(self):
         for app_quit in (False, True):
             with self.subTest(app_quit=app_quit), patch.object(sys, 'excepthook') as excepthook:
@@ -470,6 +590,7 @@ class PyDockBackendTests(unittest.TestCase):
             'from pydock.optimization.base import GlobalOptimizer\n'
             'class Independent(GlobalOptimizer):\n'
             '    uses_local_optimizer = False\n'
+            '    supported_search_parameters = ("search_steps",)\n'
             '    def search(self, objective, context, *, local_optimizer):\n'
             '        assert local_optimizer is None\n'
             '        return context.kinematics.initial()\n'
@@ -487,6 +608,7 @@ class PyDockBackendTests(unittest.TestCase):
             tab = DockingTab(window)
             self.addCleanup(self.destroy_probe_tab, tab)
             tab._global_optimizer_combo.setCurrentText('Monte Carlo')
+            self.wait_for_probes(tab)
             tab._exhaustiveness_input.setText('2')
             tab._search_steps_input.setText('3')
             tab._rescoring_check.click()
@@ -579,6 +701,30 @@ class PyDockBackendTests(unittest.TestCase):
             self.assertEqual(tab._local_optimizer_combo.currentData(), 'bfgs')
             self.assertEqual(tab._search_steps_input.text(), '57')
 
+    @unittest.skipUnless(importlib.util.find_spec('pydock') and importlib.util.find_spec('torch'),
+                         'PyDock Torch is not installed')
+    def test_old_backend_does_not_offer_fixed_subclass_niches(self):
+        from pydock import optimization
+        from pydock.optimization.registry import global_optimizers
+        from pydock.search.pso import PSOOptimizer
+        from bfee_docking.optimizer_policy import build_global, describe_gui_global
+
+        class FixedPSO(PSOOptimizer):
+            def __init__(self):
+                super().__init__(niches=4)
+
+        class WrappedPSO(PSOOptimizer):
+            def __init__(self, **kwargs):
+                super().__init__(niches=4, **kwargs)
+
+        with (patch.object(optimization, 'describe_global_optimizer', None, create=True),
+              patch.dict(global_optimizers.factories, {'fixed-pso': FixedPSO, 'wrapped-pso': WrappedPSO})):
+            for name in ('fixed-pso', 'wrapped-pso'):
+                with self.subTest(optimizer=name):
+                    self.assertNotIn('niches', describe_gui_global(name).supported_search_parameters)
+                    self.assertEqual(build_global(name)[0].niches, 4)
+            self.assertEqual(build_global('pso', niches=3)[0].niches, 3)
+
     def test_duplicate_plugins_are_excluded_with_an_explanation(self):
         def metadata(*, group):
             return [SimpleNamespace(name='duplicate'), SimpleNamespace(name='duplicate')]
@@ -587,7 +733,7 @@ class PyDockBackendTests(unittest.TestCase):
         self.addCleanup(docking_module._backend_plugins.cache_clear)
         with patch.object(docking_module, 'entry_points', side_effect=metadata):
             tab = DockingTab(SimpleNamespace(_docking_worker=None))
-            self.addCleanup(tab.close)
+            self.addCleanup(self.destroy_probe_tab, tab)
             for combo, kwarg in ((tab._scoring_combo, 'scoring'),
                                  (tab._local_optimizer_combo, 'local_optimizer'),
                                  (tab._global_optimizer_combo, 'global_optimizer')):

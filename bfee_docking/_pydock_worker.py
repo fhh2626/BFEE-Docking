@@ -56,15 +56,15 @@ def main(argv=None):
     parser.add_argument("--device", choices=('cpu', 'cuda'), required=True)
     parser.add_argument("--global_optimizer", required=True)
     parser.add_argument("--local_optimizer")
-    parser.add_argument("--search_steps", type=int, required=True)
+    parser.add_argument("--search_steps", type=int)
     parser.add_argument("--niches", type=int)
-    parser.add_argument("--exhaustiveness", type=int, required=True)
+    parser.add_argument("--exhaustiveness", type=int)
     parser.add_argument("--num_modes", type=int, required=True)
     parser.add_argument("--energy_range", type=float, required=True)
     args = parser.parse_args(argv)
 
-    if args.niches is not None and (args.global_optimizer != 'pso' or args.niches < 1):
-        parser.error('--niches requires PSO and a positive integer')
+    if args.niches is not None and args.niches < 1:
+        parser.error('--niches must be a positive integer')
 
     import torch
     from pydock.api import prepare_receptor
@@ -81,8 +81,9 @@ def main(argv=None):
                         (args.size_x, args.size_y, args.size_z))
     global_optimizer = args.global_optimizer
     capabilities = GUI_GLOBAL_CAPABILITIES.get(global_optimizer)
-    if capabilities is None:
-        global_optimizer, capabilities = build_global(global_optimizer)
+    if capabilities is None or args.niches is not None:
+        global_optimizer, capabilities = build_global(global_optimizer, niches=args.niches)
+    if args.global_optimizer not in GUI_GLOBAL_CAPABILITIES:
         if capabilities.requires_gradients:
             from pydock.scoring import scoring_supports_gradients
             if not scoring_supports_gradients(args.scoring):
@@ -91,21 +92,15 @@ def main(argv=None):
             raise ValueError(f'Global optimizer {args.global_optimizer!r} cannot use {args.local_optimizer!r}.')
     if not refine and capabilities.uses_local_optimizer:
         raise ValueError(f'Global optimizer {args.global_optimizer!r} requires a local optimizer.')
-    if args.niches is not None:
-        from pydock.search.pso import PSOOptimizer
-
-        try:
-            global_optimizer = PSOOptimizer(niches=args.niches)
-        except TypeError as exc:
-            raise RuntimeError('This PyDock version does not support PSO Sub-swarms. Update BFEE-Docking-Backend.') from exc
-    extra = {}
+    extra = {key: getattr(args, key) for key in ('exhaustiveness', 'search_steps')
+             if getattr(args, key) is not None}
     if args.rescoring is not None:
         from inspect import signature
         if 'rescoring' not in signature(DockingConfig).parameters:
             raise RuntimeError('Update BFEE-Docking-Backend to a version that supports rescoring.')
         extra['rescoring'] = args.rescoring
-    config = DockingConfig(**extra, scoring=args.scoring, exhaustiveness=args.exhaustiveness,
-                           num_modes=args.num_modes, energy_range=args.energy_range, search_steps=args.search_steps,
+    config = DockingConfig(**extra, scoring=args.scoring,
+                           num_modes=args.num_modes, energy_range=args.energy_range,
                            global_optimizer=global_optimizer, refine=refine,
                            # DockingConfig validates the name even if no local optimizer is constructed.
                            local_optimizer=args.local_optimizer if refine else 'bfgs')
@@ -128,7 +123,8 @@ def main(argv=None):
     if args.rescoring is not None:
         report.info('Final rescoring: %s', args.rescoring)
     if args.niches is not None:
-        report.info('PSO sub-swarms: %d requested', args.niches)
+        report.info('%s sub-swarms: %d requested', 'PSO' if args.global_optimizer == 'pso' else args.global_optimizer,
+                    args.niches)
     if receptor.skipped:
         report.info("Skipped non-rotatable residues: %s", ", ".join(receptor.skipped))
     loop_start = perf_counter()

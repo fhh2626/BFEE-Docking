@@ -5,12 +5,13 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QCoreApplication, QEvent, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QLineEdit, QMessageBox, QTabWidget
 
@@ -64,11 +65,22 @@ class ResultsTabTests(unittest.TestCase):
         self.window._protein_parser.get_generated_docking_range.return_value = [[0, 0, 0], [20, 20, 20]]
         self.protein = self.window._protein_tab = ProteinTab(self.window)
         self.docking_tab = self.window._docking_tab = DockingTab(self.window)
+        self.addCleanup(self.destroy_docking_tab)
         self.results = self.window._results_tab = ResultsTab(self.window)
         self.window.tabs.addTab(self.protein, "Protein")
         self.window.tabs.addTab(self.results, "Results and Visualization")
         self.window.tabs.setCurrentWidget(self.results)
         self.addCleanup(self.window.tabs.close)
+
+    def destroy_docking_tab(self):
+        self.docking_tab.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
+    def wait_for_docking_options(self):
+        deadline = time.monotonic() + 35
+        while self.docking_tab._gradient_probes and time.monotonic() < deadline:
+            QTest.qWait(20)
+        self.assertTrue(self.docking_tab._scorer_ready, self.docking_tab._gradient_note.text())
 
     def test_sort_keeps_molecule_id(self):
         self.results._sort_results_btn.click()
@@ -320,6 +332,8 @@ class ResultsTabTests(unittest.TestCase):
             engine = tab._engine_combo.currentData()
             with self.subTest(engine=engine):
                 server = engine in ('gnina', 'DSDP')
+                if engine == 'pydock':
+                    self.wait_for_docking_options()
                 self.assertEqual(tab._start_docking_btn.isEnabled(), not server)
                 supports_server = server or engine == 'pydock'
                 self.assertEqual(tab._generate_server_inputs_btn.isEnabled(), supports_server)
@@ -354,6 +368,7 @@ class ResultsTabTests(unittest.TestCase):
         parser._generated_pdbqt_file = receptor
         self.window._protein_parser = parser
         tab._global_optimizer_combo.setCurrentText('PSO')
+        self.wait_for_docking_options()
         tab._exhaustiveness_input.setText('32')
         tab._search_steps_input.setText('4')
         tab._sub_swarms_input.setText('2')

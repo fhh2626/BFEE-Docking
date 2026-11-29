@@ -7,6 +7,7 @@ import csv
 from functools import cache
 from importlib.metadata import entry_points
 import importlib.util
+import json
 import math
 import os
 import pathlib
@@ -26,13 +27,14 @@ import rdkit.ML.Cluster.Butina
 
 from . import flexible_pose, pydock_server, third_party_tools
 from ._pydock_server_run import worker_args
-from .optimizer_policy import GUI_GLOBAL_CAPABILITIES
+from .optimizer_policy import GLOBAL_REGISTRY_PROBE, GUI_GLOBAL_CAPABILITIES
 from .pymol_viewer import launch_pymol as _launch_pymol
 
 DEFAULT_ENGINE = "pydock"
 DEFAULT_SEARCH_STEPS = 24
 PYDOCK_SCORERS = ('vina', 'vinardo')
-PYDOCK_GLOBAL_OPTIMIZERS = ('pso', 'monte_carlo')
+# Fallback while backend discovery is pending or the optional backend is absent.
+_pydock_global_catalog = None
 PYDOCK_LOCAL_OPTIMIZERS = ('bfgs',)
 DOCKING_ENGINES = (DEFAULT_ENGINE, "smina", "vina-new", "qvina2", "qvinaw", "vina-classic", "DSDP", "gnina")
 SCORING_ENGINES = frozenset((DEFAULT_ENGINE, "smina", "vina-new", "gnina"))
@@ -60,6 +62,40 @@ def _check_backend_choice(group, builtins, choice):
         raise ValueError(f"Ambiguous PyDock {group} entry point {choice!r}: multiple installed providers.")
     if choice not in backend_options(group, builtins):
         raise ValueError(f"Unsupported PyDock {group} choice {choice!r}")
+
+
+def set_global_optimizer_catalog(names):
+    if (not isinstance(names, list) or not names
+            or not all(isinstance(name, str) and name for name in names)):
+        return False
+    global _pydock_global_catalog
+    _pydock_global_catalog = tuple(dict.fromkeys(names))
+    return True
+
+
+def pydock_global_builtins():
+    return _pydock_global_catalog if _pydock_global_catalog is not None else tuple(GUI_GLOBAL_CAPABILITIES)
+
+
+def has_global_optimizer_catalog():
+    return _pydock_global_catalog is not None
+
+
+def _check_global_optimizer(choice):
+    group = 'global_optimizers'
+    builtins = pydock_global_builtins()
+    # Direct Python callers can use a new built-in before any Qt tab has loaded its catalog.
+    if (not has_global_optimizer_catalog() and choice not in backend_options(group, builtins)
+            and importlib.util.find_spec('pydock') is not None):
+        try:
+            result = subprocess.run([sys.executable, '-c', GLOBAL_REGISTRY_PROBE],
+                                    capture_output=True, timeout=30, check=True,
+                                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            set_global_optimizer_catalog(json.loads(result.stdout))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass  # Keep the established unsupported/ambiguous selection diagnostic.
+        builtins = pydock_global_builtins()
+    _check_backend_choice(group, builtins, choice)
 
 
 def scoring_options(engine):
@@ -98,7 +134,7 @@ class Docking:
         ligand_pdbqts: collections.abc.Sequence[str | pathlib.Path],
         ligand_smiles: collections.abc.Sequence[str],
         docking_range: collections.abc.Sequence,
-        exhaustiveness: int = 32,
+        exhaustiveness: int | None = 32,
         num_modes: int = 10,
         scoring: str = "vina",
         output_dir: str | pathlib.Path = "docking_results",
@@ -107,7 +143,7 @@ class Docking:
         flexible_residues: str = "",
         cnn_scoring: str = "rescore",
         *, global_optimizer: str = "monte_carlo", local_optimizer: str | None = "bfgs",
-        search_steps: int = DEFAULT_SEARCH_STEPS, device: str = 'cpu', niches: int | None = None,
+        search_steps: int | None = DEFAULT_SEARCH_STEPS, device: str = 'cpu', niches: int | None = None,
         server_job: bool = False, rescoring: str | None = None,
     ):
         """
@@ -120,7 +156,7 @@ class Docking:
             docking_range: Docking range as [center, size] where:
                 - center is a sequence of 3 floats [x, y, z]
                 - size is a sequence of 3 floats [size_x, size_y, size_z]
-            exhaustiveness: Exhaustiveness of the global search (default: 32).
+            exhaustiveness: Exhaustiveness of the global search (default: 32). None lets PyDock choose.
             num_modes: Maximum number of binding modes to generate (default: 10).
             scoring: Scoring function to use, either 'vina' or 'vinardo' (default: 'vina').
             output_dir: Directory to save docking results (default: 'docking_results').
@@ -139,9 +175,9 @@ class Docking:
             global_optimizer, local_optimizer: PyDock optimizer identifiers. Direct API calls
                 retain the Monte Carlo/BFGS defaults. Pass None to skip final refinement
                 with a global optimizer that does not use a local optimizer during search.
-            search_steps: Number of global search rounds (PyDock only, default: 24).
+            search_steps: Number of global search rounds (PyDock only, default: 24). None uses its default.
             device: 'cpu' or 'cuda' for PyDock. 'cuda' uses the compatible GPU with the most total memory.
-            niches: Requested sub-swarms for PyDock PSO. None preserves the backend default.
+            niches: Requested sub-swarms for a compatible PyDock optimizer. None uses its default.
             rescoring: Optional PyDock scorer for final pose scoring and ranking.
         
         Raises:
@@ -193,12 +229,14 @@ class Docking:
         else:
             self._scoring = "vina"
 
-        if engine == DEFAULT_ENGINE and (type(search_steps) is not int or search_steps < 1):
+        if exhaustiveness is None and engine != DEFAULT_ENGINE:
+            raise ValueError('exhaustiveness is required for this docking engine')
+        if engine == DEFAULT_ENGINE and search_steps is not None and (type(search_steps) is not int or search_steps < 1):
             raise ValueError('search_steps must be a positive integer')
         if engine == DEFAULT_ENGINE:
             if device not in ('cpu', 'cuda'):
                 raise ValueError("device must be 'cpu' or 'cuda'")
-            _check_backend_choice('global_optimizers', PYDOCK_GLOBAL_OPTIMIZERS, global_optimizer)
+            _check_global_optimizer(global_optimizer)
             if local_optimizer is None:
                 caps = GUI_GLOBAL_CAPABILITIES.get(global_optimizer)
                 if caps is not None and caps.uses_local_optimizer:
@@ -206,8 +244,8 @@ class Docking:
             else:
                 _check_backend_choice('local_optimizers', PYDOCK_LOCAL_OPTIMIZERS, local_optimizer)
         if niches is not None:
-            if engine != DEFAULT_ENGINE or global_optimizer != 'pso':
-                raise ValueError('Sub-swarms is only supported with PyDock PSO.')
+            if engine != DEFAULT_ENGINE:
+                raise ValueError('Sub-swarms is only supported with BFEE-Docking-Backend.')
             if type(niches) is not int or niches < 1:
                 raise ValueError('niches must be a positive integer')
         self._device = device
@@ -574,11 +612,12 @@ class Docking:
     def _pydock_settings(self, center, size, energy_range):
         settings = dict(docking_range=[[float(v) for v in vector] for vector in (center, size)],
                         flexible_residues=self._flexible_residues, scoring=self._scoring,
-                        exhaustiveness=self._exhaustiveness, num_modes=self._num_modes,
-                        energy_range=energy_range, search_steps=self._search_steps, device=self._device,
-                        global_optimizer=self._global_optimizer, local_optimizer=self._local_optimizer, niches=self._niches)
-        if self._rescoring is not None:
-            settings['rescoring'] = self._rescoring
+                        num_modes=self._num_modes, energy_range=energy_range, device=self._device,
+                        global_optimizer=self._global_optimizer, local_optimizer=self._local_optimizer)
+        for key in ('exhaustiveness', 'search_steps', 'niches', 'rescoring'):
+            value = getattr(self, f'_{key}')
+            if value is not None:
+                settings[key] = value
         return settings
 
     def generate_pydock_job_package(self):

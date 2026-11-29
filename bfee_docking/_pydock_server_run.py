@@ -43,14 +43,15 @@ def read_index(root):
 def worker_args(cfg, receptor, ligand, poses, sides):
     args = ['--receptor', str(receptor), '--ligand', str(ligand), '--out', str(poses),
             f"--scoring={cfg['scoring']}", f"--global_optimizer={cfg['global_optimizer']}"]
-    for key in ('search_steps', 'device', 'exhaustiveness', 'num_modes', 'energy_range'):
+    for key in ('device', 'num_modes', 'energy_range'):
         args.extend((f'--{key}', str(cfg[key])))
+    for key in ('exhaustiveness', 'search_steps', 'niches'):
+        if cfg.get(key) is not None:
+            args.extend((f'--{key}', str(cfg[key])))
     if cfg.get('rescoring') is not None:
         args.append(f"--rescoring={cfg['rescoring']}")
     if cfg['local_optimizer'] is not None:
         args.append(f"--local_optimizer={cfg['local_optimizer']}")
-    if cfg['niches'] is not None:
-        args.extend(('--niches', str(cfg['niches'])))
     for prefix, values in zip(('center', 'size'), cfg['docking_range'], strict=True):
         args.extend(f'--{prefix}_{axis}={value}' for axis, value in zip('xyz', values, strict=True))
     if cfg['flexible_residues']:
