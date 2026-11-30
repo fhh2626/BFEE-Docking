@@ -17,9 +17,10 @@ with os.fdopen(os.dup(1), 'w', encoding='ascii') as reply:
         answer = f'{type(exc).__name__}: {exc}'[:240]
     json.dump(answer, reply)
 '''
-GLOBAL_REGISTRY_PROBE = CAPABILITY_PROBE_SCRIPT % (
-    'from pydock.optimization.registry import global_optimizers\n'
-    '        answer = sorted(global_optimizers.factories)')
+OPTIMIZER_REGISTRY_PROBE = CAPABILITY_PROBE_SCRIPT % (
+    'from pydock.optimization.registry import global_optimizers, local_optimizers\n'
+    '        answer = dict(global_optimizers=sorted(global_optimizers.factories),\n'
+    '                      local_optimizers=sorted(local_optimizers.factories))')
 
 
 @dataclass(frozen=True)

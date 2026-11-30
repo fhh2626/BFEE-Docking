@@ -106,6 +106,97 @@ class PyDockBackendTests(unittest.TestCase):
         package, = self.output.glob('result/pydock_job-*')
         self.assertTrue((package / 'docking_config.json').is_file())
 
+    @unittest.skipUnless(importlib.util.find_spec('pydock') and importlib.util.find_spec('torch'),
+                         'PyDock Torch is not installed')
+    def test_discovered_builtin_local_optimizer_reaches_local_and_server_workers(self):
+        from pydock.optimization.registry import local_optimizers
+
+        if 'trust_sr1' not in local_optimizers.factories:
+            self.skipTest('Trust-Region SR1 is not installed')
+        # Cover headless Docking construction before any Qt discovery has run.
+        with patch.object(docking_module, '_optimizer_catalog', None):
+            direct = self.docking(global_optimizer='pso', local_optimizer='trust_sr1', server_job=True)
+            self.assertEqual(direct._local_optimizer, 'trust_sr1')
+
+        window = SimpleNamespace(_output_directory=self.output, _protein_parser=Mock(), _docking_worker=None,
+                                 _ligand_pdbqt_files=[self.ligand], _ligand_smiles_list=['C'], _results_tab=Mock(),
+                                 _show_warning=Mock(), _show_error=Mock(), _show_info=Mock())
+        window._protein_parser.get_generated_pdbqt_path.return_value = self.receptor
+        window._protein_parser.get_generated_docking_range.return_value = [[3, 0, 0], [6, 6, 6]]
+        with (patch.object(docking_module, '_optimizer_catalog', None),
+              patch.object(self.app, '_bfee_optimizer_registry_discovery', None, create=True)):
+            tab = DockingTab(window)
+            discovery = self.app._bfee_optimizer_registry_discovery
+            try:
+                deadline = time.monotonic() + 35
+                while discovery._probes and time.monotonic() < deadline:
+                    QTest.qWait(20)
+                self.wait_for_probes(tab)
+                self.assertTrue(tab._start_docking_btn.isEnabled(), tab._gradient_note.text())
+                sr1 = tab._local_optimizer_combo.findData('trust_sr1')
+                self.assertGreaterEqual(sr1, 0)
+                tab._exhaustiveness_input.setText('4')
+                tab._search_steps_input.setText('3')
+                tab._sub_swarms_input.setText('1')
+                tab._local_optimizer_combo.setCurrentIndex(sr1)
+                self.assertEqual(tab._search_steps_input.text(), '3')
+                with patch('bfee_docking.tabs.docking_tab.DockingWorker.start'):
+                    tab._start_docking_btn.click()
+                window._show_error.assert_not_called()
+                job = window._docking_worker.docking_instance
+                row, = job.run_docking()
+                self.assertTrue(row['success'], row)
+                self.assertIn('Local optimizer: trust_sr1 | Search steps: 3', row['stdout'])
+                tab._on_local_worker_stopped()
+                tab._generate_server_inputs_btn.click()
+                window._show_error.assert_not_called()
+                package, = self.output.glob('result/pydock_job-*')
+                cfg = json.loads((package / 'docking_config.json').read_text(encoding='utf-8'))
+                self.assertEqual(cfg['local_optimizer'], 'trust_sr1')
+                run = subprocess.run([sys.executable, '-m', 'bfee_job._pydock_server_run'], cwd=package,
+                                     capture_output=True, timeout=45)
+                log = (package / 'results/ligand_0001_log.txt').read_text(encoding='utf-8')
+                self.assertEqual(run.returncode, 0, log)
+                self.assertIn('Local optimizer: trust_sr1 | Search steps: 3', log)
+                row, = job.load_pydock_results(package)
+                self.assertTrue(row['success'], row)
+            finally:
+                self.destroy_probe_tab(tab)
+                self.destroy_probe_tab(discovery)
+
+    def test_delayed_local_discovery_does_not_save_an_automatic_none(self):
+        from bfee_docking.optimizer_policy import GlobalCapabilities
+        from bfee_docking.tabs import docking_tab
+
+        name = 'sr1-search'
+        for found in (True, False):
+            with (self.subTest(found=found), patch.object(docking_module, '_optimizer_catalog', None),
+                  patch.object(self.app, '_bfee_optimizer_registry_discovery', None, create=True),
+                  patch.object(docking_module, '_backend_plugins',
+                               side_effect=lambda group: {name: 1} if group == 'global_optimizers' else {}),
+                  patch.object(docking_tab.importlib.util, 'find_spec', return_value=Mock()),
+                  patch.object(docking_tab, 'OPTIMIZER_REGISTRY_PROBE', 'import time; time.sleep(60)'),
+                  patch.object(docking_tab, '_OPTIMIZER_PROBE_SCRIPT', 'import time; time.sleep(60)')):
+                tab = DockingTab(SimpleNamespace(_docking_worker=None))
+                discovery = self.app._bfee_optimizer_registry_discovery
+                try:
+                    tab._global_capabilities[name] = GlobalCapabilities(
+                        False, allowed_local_optimizers=('trust_sr1',), default_local_optimizer='trust_sr1')
+                    tab._global_optimizer_combo.setCurrentIndex(tab._global_optimizer_combo.findData(name))
+                    self.assertFalse(tab._start_docking_btn.isEnabled())
+                    self.assertFalse(tab._generate_server_inputs_btn.isEnabled())
+                    discovery.stop()
+                    if found:
+                        discovery._complete(dict(global_optimizers=['pso', 'monte_carlo'],
+                                                 local_optimizers=['bfgs', 'trust_sr1']), '')
+                    else:
+                        discovery._complete(None, 'Capability check timed out.')
+                    self.assertTrue(tab._start_docking_btn.isEnabled(), tab._gradient_note.text())
+                    self.assertEqual(tab._local_optimizer_combo.currentData(), 'trust_sr1' if found else None)
+                finally:
+                    self.destroy_probe_tab(tab)
+                    self.destroy_probe_tab(discovery)
+
     def test_optional_backend_rescoring_controls(self):
         tab = DockingTab(SimpleNamespace(_docking_worker=None))
         self.addCleanup(self.destroy_probe_tab, tab)
@@ -525,8 +616,8 @@ class NichesOnly(DefaultsOnly):
     def test_registry_probe_reaped_when_owner_destroyed_before_app_quit(self):
         from bfee_docking.tabs import docking_tab
 
-        with patch.object(docking_tab, 'GLOBAL_REGISTRY_PROBE', 'import time; time.sleep(60)'):
-            discovery = docking_tab._GlobalRegistryDiscovery(self.app)
+        with patch.object(docking_tab, 'OPTIMIZER_REGISTRY_PROBE', 'import time; time.sleep(60)'):
+            discovery = docking_tab._OptimizerRegistryDiscovery(self.app)
         self.addCleanup(self.destroy_probe_tab, discovery)
         process, = discovery._probes
         self.assertTrue(process.waitForStarted(5000))

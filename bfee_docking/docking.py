@@ -27,15 +27,15 @@ import rdkit.ML.Cluster.Butina
 
 from . import flexible_pose, pydock_server, third_party_tools
 from ._pydock_server_run import worker_args
-from .optimizer_policy import GLOBAL_REGISTRY_PROBE, GUI_GLOBAL_CAPABILITIES
+from .optimizer_policy import OPTIMIZER_REGISTRY_PROBE, GUI_GLOBAL_CAPABILITIES
 from .pymol_viewer import launch_pymol as _launch_pymol
 
 DEFAULT_ENGINE = "pydock"
 DEFAULT_SEARCH_STEPS = 24
 PYDOCK_SCORERS = ('vina', 'vinardo')
 # Fallback while backend discovery is pending or the optional backend is absent.
-_pydock_global_catalog = None
-PYDOCK_LOCAL_OPTIMIZERS = ('bfgs',)
+_optimizer_catalog = None
+_OPTIMIZER_FALLBACKS = {'global_optimizers': tuple(GUI_GLOBAL_CAPABILITIES), 'local_optimizers': ('bfgs',)}
 DOCKING_ENGINES = (DEFAULT_ENGINE, "smina", "vina-new", "qvina2", "qvinaw", "vina-classic", "DSDP", "gnina")
 SCORING_ENGINES = frozenset((DEFAULT_ENGINE, "smina", "vina-new", "gnina"))
 FLEXIBLE_ENGINES = frozenset((DEFAULT_ENGINE, "smina", "gnina"))
@@ -64,37 +64,39 @@ def _check_backend_choice(group, builtins, choice):
         raise ValueError(f"Unsupported PyDock {group} choice {choice!r}")
 
 
-def set_global_optimizer_catalog(names):
-    if (not isinstance(names, list) or not names
-            or not all(isinstance(name, str) and name for name in names)):
+def set_optimizer_catalog(catalog):
+    if not isinstance(catalog, dict) or catalog.keys() != _OPTIMIZER_FALLBACKS.keys():
         return False
-    global _pydock_global_catalog
-    _pydock_global_catalog = tuple(dict.fromkeys(names))
+    for names in catalog.values():
+        if (not isinstance(names, list) or not names
+                or not all(isinstance(name, str) and name for name in names)):
+            return False
+    global _optimizer_catalog
+    _optimizer_catalog = {group: tuple(dict.fromkeys(names)) for group, names in catalog.items()}
     return True
 
 
-def pydock_global_builtins():
-    return _pydock_global_catalog if _pydock_global_catalog is not None else tuple(GUI_GLOBAL_CAPABILITIES)
+def pydock_optimizer_builtins(group):
+    return (_optimizer_catalog if _optimizer_catalog is not None else _OPTIMIZER_FALLBACKS)[group]
 
 
-def has_global_optimizer_catalog():
-    return _pydock_global_catalog is not None
+def has_optimizer_catalog():
+    return _optimizer_catalog is not None
 
 
-def _check_global_optimizer(choice):
-    group = 'global_optimizers'
-    builtins = pydock_global_builtins()
+def _check_optimizer_choice(group, choice):
+    builtins = pydock_optimizer_builtins(group)
     # Direct Python callers can use a new built-in before any Qt tab has loaded its catalog.
-    if (not has_global_optimizer_catalog() and choice not in backend_options(group, builtins)
+    if (not has_optimizer_catalog() and choice not in backend_options(group, builtins)
             and importlib.util.find_spec('pydock') is not None):
         try:
-            result = subprocess.run([sys.executable, '-c', GLOBAL_REGISTRY_PROBE],
+            result = subprocess.run([sys.executable, '-c', OPTIMIZER_REGISTRY_PROBE],
                                     capture_output=True, timeout=30, check=True,
                                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-            set_global_optimizer_catalog(json.loads(result.stdout))
+            set_optimizer_catalog(json.loads(result.stdout))
         except (OSError, ValueError, subprocess.SubprocessError):
             pass  # Keep the established unsupported/ambiguous selection diagnostic.
-        builtins = pydock_global_builtins()
+        builtins = pydock_optimizer_builtins(group)
     _check_backend_choice(group, builtins, choice)
 
 
@@ -236,13 +238,13 @@ class Docking:
         if engine == DEFAULT_ENGINE:
             if device not in ('cpu', 'cuda'):
                 raise ValueError("device must be 'cpu' or 'cuda'")
-            _check_global_optimizer(global_optimizer)
+            _check_optimizer_choice('global_optimizers', global_optimizer)
             if local_optimizer is None:
                 caps = GUI_GLOBAL_CAPABILITIES.get(global_optimizer)
                 if caps is not None and caps.uses_local_optimizer:
                     raise ValueError(f'Global optimizer {global_optimizer!r} requires a local optimizer.')
             else:
-                _check_backend_choice('local_optimizers', PYDOCK_LOCAL_OPTIMIZERS, local_optimizer)
+                _check_optimizer_choice('local_optimizers', local_optimizer)
         if niches is not None:
             if engine != DEFAULT_ENGINE:
                 raise ValueError('Sub-swarms is only supported with BFEE-Docking-Backend.')

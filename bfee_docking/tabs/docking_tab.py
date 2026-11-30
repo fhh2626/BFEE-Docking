@@ -13,7 +13,7 @@ from PySide6.QtCore import QObject, QCoreApplication, QLocale, QProcess, QProces
 
 from .. import docking
 from ..optimizer_policy import (
-    CAPABILITY_PROBE_SCRIPT, DEFAULT_GLOBAL, FALLBACK_GLOBAL, GLOBAL_REGISTRY_PROBE,
+    CAPABILITY_PROBE_SCRIPT, DEFAULT_GLOBAL, FALLBACK_GLOBAL, OPTIMIZER_REGISTRY_PROBE,
     GUI_GLOBAL_CAPABILITIES, GlobalCapabilities,
 )
 
@@ -58,19 +58,23 @@ def _stop_gradient_probes(probes):
     probes.clear()
 
 
-class _GlobalRegistryDiscovery(QObject):
-    ready = Signal()
+class _OptimizerRegistryDiscovery(QObject):
+    finished = Signal()
 
     def __init__(self, app):
         super().__init__(app)
         self._probes = probes = {}
         self.destroyed.connect(lambda: _stop_gradient_probes(probes))
         app.aboutToQuit.connect(self.stop)
-        DockingTab._start_backend_probe(self, self._probes, ('registry', None), GLOBAL_REGISTRY_PROBE, self._complete)
+        DockingTab._start_backend_probe(self, self._probes, ('registry', None), OPTIMIZER_REGISTRY_PROBE, self._complete)
+
+    @property
+    def pending(self):
+        return bool(self._probes)
 
     def _complete(self, answer, reason):
-        if docking.set_global_optimizer_catalog(answer):
-            self.ready.emit()
+        docking.set_optimizer_catalog(answer)
+        self.finished.emit()
 
     @Slot()
     def stop(self):
@@ -124,7 +128,7 @@ class DockingTab(QWidget):
         self._preferred_local = GUI_GLOBAL_CAPABILITIES[DEFAULT_GLOBAL].default_local_optimizer
         self._scorer_ready = True
         self._setup_ui()
-        self._discover_global_optimizers()
+        self._discover_optimizers()
 
     def _setup_ui(self):
         main_layout = QVBoxLayout(self)
@@ -203,17 +207,10 @@ class DockingTab(QWidget):
         opt_layout.addWidget(self._global_optimizer_combo)
         opt_layout.addWidget(QLabel("Local Optimization:"))
         self._local_optimizer_combo = QComboBox()
-        self._local_optimizer_labels = {
-            name: 'BFGS' if name == 'bfgs' else f'{name} (plugin)'
-            for name in docking.backend_options('local_optimizers', docking.PYDOCK_LOCAL_OPTIMIZERS)
-        }
-        for combo, group, builtins in (
-            (self._scoring_combo, 'scorers', (*docking.PYDOCK_SCORERS, 'default')),
-            (self._local_optimizer_combo, 'local_optimizers', docking.PYDOCK_LOCAL_OPTIMIZERS),
-        ):
-            excluded = docking.ambiguous_backend_plugins(group, builtins)
-            if excluded:
-                combo.setToolTip('Unavailable (multiple installed PyDock providers): ' + ', '.join(excluded))
+        self._update_local_optimizer_options()
+        excluded = docking.ambiguous_backend_plugins('scorers', (*docking.PYDOCK_SCORERS, 'default'))
+        if excluded:
+            self._scoring_combo.setToolTip('Unavailable (multiple installed PyDock providers): ' + ', '.join(excluded))
         opt_layout.addWidget(self._local_optimizer_combo)
         opt_layout.addStretch()
 
@@ -315,7 +312,7 @@ class DockingTab(QWidget):
 
     def _populate_global_optimizers(self):
         combo = self._global_optimizer_combo
-        builtins = docking.pydock_global_builtins()
+        builtins = docking.pydock_optimizer_builtins('global_optimizers')
         labels = {'pso': 'PSO', 'monte_carlo': 'Monte Carlo'}
         previous = combo.currentData() or self._preferred_global
         with QSignalBlocker(combo):
@@ -330,19 +327,32 @@ class DockingTab(QWidget):
         excluded = docking.ambiguous_backend_plugins('global_optimizers', builtins)
         combo.setToolTip('Unavailable (multiple installed PyDock providers): ' + ', '.join(excluded) if excluded else '')
 
-    def _discover_global_optimizers(self):
-        if docking.has_global_optimizer_catalog() or not self._has_backend:
+    def _update_local_optimizer_options(self):
+        group = 'local_optimizers'
+        builtins = docking.pydock_optimizer_builtins(group)
+        labels = {'bfgs': 'BFGS', 'trust_sr1': 'Trust-Region SR1'}
+        self._local_optimizer_labels = {
+            name: labels.get(name, name) if name in builtins else f'{name} (plugin)'
+            for name in docking.backend_options(group, builtins)
+        }
+        excluded = docking.ambiguous_backend_plugins(group, builtins)
+        self._local_optimizer_combo.setToolTip(
+            'Unavailable (multiple installed PyDock providers): ' + ', '.join(excluded) if excluded else '')
+
+    def _discover_optimizers(self):
+        if docking.has_optimizer_catalog() or not self._has_backend:
             return
 
         app = QCoreApplication.instance()
-        discovery = getattr(app, '_bfee_global_registry_discovery', None)
+        discovery = getattr(app, '_bfee_optimizer_registry_discovery', None)
         if discovery is None:
-            discovery = app._bfee_global_registry_discovery = _GlobalRegistryDiscovery(app)
-        discovery.ready.connect(self._on_global_registry_ready)
+            discovery = app._bfee_optimizer_registry_discovery = _OptimizerRegistryDiscovery(app)
+        discovery.finished.connect(self._on_optimizer_registry_finished)
 
     @Slot()
-    def _on_global_registry_ready(self):
+    def _on_optimizer_registry_finished(self):
         self._populate_global_optimizers()
+        self._update_local_optimizer_options()
         self._refresh_scorer()
 
     def _on_global_optimizer_changed(self):
@@ -395,23 +405,33 @@ class DockingTab(QWidget):
         backend = self._engine_combo.currentData() == docking.DEFAULT_ENGINE
         has_gradients = self._gradient_cache.get(scorer)
         target = None
+        waiting_for_catalog = False
         if backend:
+            caps = self._global_capabilities.get(self._preferred_global)
             if has_gradients is None:
                 target = ('scorer', scorer)
-            elif self._preferred_global not in self._global_capabilities:
+            elif caps is None:
                 target = ('optimizer', self._preferred_global)
-            elif (not self._global_capabilities[self._preferred_global].local_choices(
-                      has_gradients, self._local_optimizer_labels)
-                  and FALLBACK_GLOBAL not in self._global_capabilities
-                  and self._global_optimizer_combo.findData(FALLBACK_GLOBAL) >= 0):
-                target = ('optimizer', FALLBACK_GLOBAL)
+            else:
+                discovery = getattr(QCoreApplication.instance(), '_bfee_optimizer_registry_discovery', None)
+                # Do not save a fallback choice while declared local optimizers might still be discovered.
+                waiting_for_catalog = (has_gradients and discovery is not None and discovery.pending
+                                       and any(name not in self._local_optimizer_labels
+                                               for name in (caps.allowed_local_optimizers or ())))
+                if (not waiting_for_catalog and not caps.local_choices(has_gradients, self._local_optimizer_labels)
+                        and FALLBACK_GLOBAL not in self._global_capabilities
+                        and self._global_optimizer_combo.findData(FALLBACK_GLOBAL) >= 0):
+                    target = ('optimizer', FALLBACK_GLOBAL)
         probes = self._gradient_probes
         for process, pending in list(probes.items()):
             if pending is not None and pending != target:
                 probes[process] = None  # Keep tracking it for teardown until it exits.
                 process.kill()
         if target is None:
-            self._apply_compatibility(has_gradients if backend else True)
+            if waiting_for_catalog:
+                self._apply_compatibility(None, 'Discovering local optimizers…', allow_global=True)
+            else:
+                self._apply_compatibility(has_gradients if backend else True)
             return
         kind, name = target
         check = 'gradients' if kind == 'scorer' else 'optimizer capabilities'
