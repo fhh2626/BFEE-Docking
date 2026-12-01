@@ -309,7 +309,7 @@ class DockingTab(QWidget):
     def _populate_global_optimizers(self):
         combo = self._global_optimizer_combo
         builtins = docking.pydock_registered_names('global_optimizers')
-        labels = {'pso': 'PSO', 'monte_carlo': 'Monte Carlo'}
+        labels = {'pso': 'PSO', 'monte_carlo': 'Monte Carlo', 'shade_cmaes': 'SHADE/CMA-ES'}
         previous = combo.currentData() or self._preferred_global
         with QSignalBlocker(combo):
             combo.clear()
