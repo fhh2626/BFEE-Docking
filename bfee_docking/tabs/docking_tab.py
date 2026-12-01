@@ -13,7 +13,7 @@ from PySide6.QtCore import QObject, QCoreApplication, QLocale, QProcess, QProces
 
 from .. import docking
 from ..optimizer_policy import (
-    CAPABILITY_PROBE_SCRIPT, DEFAULT_GLOBAL, FALLBACK_GLOBAL, OPTIMIZER_REGISTRY_PROBE,
+    BACKEND_REGISTRY_PROBE, CAPABILITY_PROBE_SCRIPT, DEFAULT_GLOBAL, FALLBACK_GLOBAL,
     GUI_GLOBAL_CAPABILITIES, GlobalCapabilities,
 )
 
@@ -58,7 +58,7 @@ def _stop_gradient_probes(probes):
     probes.clear()
 
 
-class _OptimizerRegistryDiscovery(QObject):
+class _BackendRegistryDiscovery(QObject):
     finished = Signal()
 
     def __init__(self, app):
@@ -66,14 +66,14 @@ class _OptimizerRegistryDiscovery(QObject):
         self._probes = probes = {}
         self.destroyed.connect(lambda: _stop_gradient_probes(probes))
         app.aboutToQuit.connect(self.stop)
-        DockingTab._start_backend_probe(self, self._probes, ('registry', None), OPTIMIZER_REGISTRY_PROBE, self._complete)
+        DockingTab._start_backend_probe(self, self._probes, ('registry', None), BACKEND_REGISTRY_PROBE, self._complete)
 
     @property
     def pending(self):
         return bool(self._probes)
 
     def _complete(self, answer, reason):
-        docking.set_optimizer_catalog(answer)
+        docking.set_backend_catalog(answer)
         self.finished.emit()
 
     @Slot()
@@ -118,7 +118,7 @@ class DockingTab(QWidget):
         self._previous_engine = None
         self._engine_scoring = {}
         self._search_profile = None
-        self._gradient_cache = dict.fromkeys(docking.PYDOCK_SCORERS, True)  # Backend's built-in Vina family.
+        self._gradient_cache = dict.fromkeys(docking.PYDOCK_VINA_SCORERS, True)  # Backend's built-in Vina family.
         self._gradient_probes = probes = {}
         self.destroyed.connect(lambda: _stop_gradient_probes(probes))
         QCoreApplication.instance().aboutToQuit.connect(self._on_app_quit)
@@ -128,7 +128,7 @@ class DockingTab(QWidget):
         self._preferred_local = GUI_GLOBAL_CAPABILITIES[DEFAULT_GLOBAL].default_local_optimizer
         self._scorer_ready = True
         self._setup_ui()
-        self._discover_optimizers()
+        self._discover_backend_options()
 
     def _setup_ui(self):
         main_layout = QVBoxLayout(self)
@@ -208,9 +208,6 @@ class DockingTab(QWidget):
         opt_layout.addWidget(QLabel("Local Optimization:"))
         self._local_optimizer_combo = QComboBox()
         self._update_local_optimizer_options()
-        excluded = docking.ambiguous_backend_plugins('scorers', (*docking.PYDOCK_SCORERS, 'default'))
-        if excluded:
-            self._scoring_combo.setToolTip('Unavailable (multiple installed PyDock providers): ' + ', '.join(excluded))
         opt_layout.addWidget(self._local_optimizer_combo)
         opt_layout.addStretch()
 
@@ -241,8 +238,7 @@ class DockingTab(QWidget):
         self._rescoring_check.setToolTip('Use a separate function for final pose scoring and ranking.')
         self._rescoring_label = QLabel('Rescoring Function:')
         self._rescoring_combo = QComboBox()
-        self._rescoring_combo.addItems(docking.scoring_options(docking.DEFAULT_ENGINE))
-        self._rescoring_combo.setToolTip(self._scoring_combo.toolTip())
+        self._populate_scoring_options(self._rescoring_combo, docking.DEFAULT_ENGINE, 'vina')
         for widget in (self._rescoring_label, self._rescoring_combo):
             widget.setEnabled(False)
             self._rescoring_check.toggled.connect(widget.setEnabled)
@@ -312,7 +308,7 @@ class DockingTab(QWidget):
 
     def _populate_global_optimizers(self):
         combo = self._global_optimizer_combo
-        builtins = docking.pydock_optimizer_builtins('global_optimizers')
+        builtins = docking.pydock_registered_names('global_optimizers')
         labels = {'pso': 'PSO', 'monte_carlo': 'Monte Carlo'}
         previous = combo.currentData() or self._preferred_global
         with QSignalBlocker(combo):
@@ -329,7 +325,7 @@ class DockingTab(QWidget):
 
     def _update_local_optimizer_options(self):
         group = 'local_optimizers'
-        builtins = docking.pydock_optimizer_builtins(group)
+        builtins = docking.pydock_registered_names(group)
         labels = {'bfgs': 'BFGS', 'trust_sr1': 'Trust-Region SR1'}
         self._local_optimizer_labels = {
             name: labels.get(name, name) if name in builtins else f'{name} (plugin)'
@@ -339,20 +335,37 @@ class DockingTab(QWidget):
         self._local_optimizer_combo.setToolTip(
             'Unavailable (multiple installed PyDock providers): ' + ', '.join(excluded) if excluded else '')
 
-    def _discover_optimizers(self):
-        if docking.has_optimizer_catalog() or not self._has_backend:
+    def _populate_scoring_options(self, combo, engine, preferred):
+        choices = docking.scoring_options(engine)
+        with QSignalBlocker(combo):
+            combo.clear()
+            combo.addItems(choices)
+            combo.setCurrentText(preferred if preferred in choices else choices[0])
+        excluded = (docking.ambiguous_backend_plugins('scorers', docking.pydock_registered_names('scorers'))
+                    if engine == docking.DEFAULT_ENGINE else ())
+        combo.setToolTip('Unavailable (multiple installed PyDock providers): ' + ', '.join(excluded) if excluded else '')
+        return len(choices) > 1
+
+    def _discover_backend_options(self):
+        if docking.has_backend_catalog() or not self._has_backend:
             return
 
         app = QCoreApplication.instance()
-        discovery = getattr(app, '_bfee_optimizer_registry_discovery', None)
+        discovery = getattr(app, '_bfee_backend_registry_discovery', None)
         if discovery is None:
-            discovery = app._bfee_optimizer_registry_discovery = _OptimizerRegistryDiscovery(app)
-        discovery.finished.connect(self._on_optimizer_registry_finished)
+            discovery = app._bfee_backend_registry_discovery = _BackendRegistryDiscovery(app)
+        discovery.finished.connect(self._on_backend_registry_finished)
 
     @Slot()
-    def _on_optimizer_registry_finished(self):
+    def _on_backend_registry_finished(self):
         self._populate_global_optimizers()
         self._update_local_optimizer_options()
+        has_choices = self._populate_scoring_options(self._scoring_combo, self._engine_combo.currentData(),
+                                                     self._scoring_combo.currentText())
+        self._scoring_combo.setEnabled(has_choices)
+        self._scoring_label.setEnabled(has_choices)
+        self._populate_scoring_options(self._rescoring_combo, docking.DEFAULT_ENGINE,
+                                       self._rescoring_combo.currentText())
         self._refresh_scorer()
 
     def _on_global_optimizer_changed(self):
@@ -413,7 +426,7 @@ class DockingTab(QWidget):
             elif caps is None:
                 target = ('optimizer', self._preferred_global)
             else:
-                discovery = getattr(QCoreApplication.instance(), '_bfee_optimizer_registry_discovery', None)
+                discovery = getattr(QCoreApplication.instance(), '_bfee_backend_registry_discovery', None)
                 # Do not save a fallback choice while declared local optimizers might still be discovered.
                 waiting_for_catalog = (has_gradients and discovery is not None and discovery.pending
                                        and any(name not in self._local_optimizer_labels
@@ -563,13 +576,9 @@ class DockingTab(QWidget):
         if self._previous_engine is not None:
             self._engine_scoring[self._previous_engine] = self._scoring_combo.currentText()
         scoring = self._engine_scoring.get(engine_name, 'vina')
-        choices = docking.scoring_options(engine_name)
-        with QSignalBlocker(self._scoring_combo):
-            self._scoring_combo.clear()
-            self._scoring_combo.addItems(choices)
-            self._scoring_combo.setCurrentText(scoring if scoring in choices else choices[0])
-        self._scoring_combo.setEnabled(len(choices) > 1)
-        self._scoring_label.setEnabled(len(choices) > 1)
+        has_choices = self._populate_scoring_options(self._scoring_combo, engine_name, scoring)
+        self._scoring_combo.setEnabled(has_choices)
+        self._scoring_label.setEnabled(has_choices)
         self._previous_engine = engine_name
         self._backend_options.setEnabled(engine_name == docking.DEFAULT_ENGINE)
         self._refresh_scorer()

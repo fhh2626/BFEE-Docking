@@ -114,7 +114,7 @@ class PyDockBackendTests(unittest.TestCase):
         if 'trust_sr1' not in local_optimizers.factories:
             self.skipTest('Trust-Region SR1 is not installed')
         # Cover headless Docking construction before any Qt discovery has run.
-        with patch.object(docking_module, '_optimizer_catalog', None):
+        with patch.object(docking_module, '_backend_catalog', None):
             direct = self.docking(global_optimizer='pso', local_optimizer='trust_sr1', server_job=True)
             self.assertEqual(direct._local_optimizer, 'trust_sr1')
 
@@ -123,14 +123,12 @@ class PyDockBackendTests(unittest.TestCase):
                                  _show_warning=Mock(), _show_error=Mock(), _show_info=Mock())
         window._protein_parser.get_generated_pdbqt_path.return_value = self.receptor
         window._protein_parser.get_generated_docking_range.return_value = [[3, 0, 0], [6, 6, 6]]
-        with (patch.object(docking_module, '_optimizer_catalog', None),
-              patch.object(self.app, '_bfee_optimizer_registry_discovery', None, create=True)):
+        with (patch.object(docking_module, '_backend_catalog', None),
+              patch.object(self.app, '_bfee_backend_registry_discovery', None, create=True)):
             tab = DockingTab(window)
-            discovery = self.app._bfee_optimizer_registry_discovery
+            discovery = self.app._bfee_backend_registry_discovery
             try:
-                deadline = time.monotonic() + 35
-                while discovery._probes and time.monotonic() < deadline:
-                    QTest.qWait(20)
+                self.wait_for_registry()
                 self.wait_for_probes(tab)
                 self.assertTrue(tab._start_docking_btn.isEnabled(), tab._gradient_note.text())
                 sr1 = tab._local_optimizer_combo.findData('trust_sr1')
@@ -170,15 +168,15 @@ class PyDockBackendTests(unittest.TestCase):
 
         name = 'sr1-search'
         for found in (True, False):
-            with (self.subTest(found=found), patch.object(docking_module, '_optimizer_catalog', None),
-                  patch.object(self.app, '_bfee_optimizer_registry_discovery', None, create=True),
+            with (self.subTest(found=found), patch.object(docking_module, '_backend_catalog', None),
+                  patch.object(self.app, '_bfee_backend_registry_discovery', None, create=True),
                   patch.object(docking_module, '_backend_plugins',
                                side_effect=lambda group: {name: 1} if group == 'global_optimizers' else {}),
                   patch.object(docking_tab.importlib.util, 'find_spec', return_value=Mock()),
-                  patch.object(docking_tab, 'OPTIMIZER_REGISTRY_PROBE', 'import time; time.sleep(60)'),
+                  patch.object(docking_tab, 'BACKEND_REGISTRY_PROBE', 'import time; time.sleep(60)'),
                   patch.object(docking_tab, '_OPTIMIZER_PROBE_SCRIPT', 'import time; time.sleep(60)')):
                 tab = DockingTab(SimpleNamespace(_docking_worker=None))
-                discovery = self.app._bfee_optimizer_registry_discovery
+                discovery = self.app._bfee_backend_registry_discovery
                 try:
                     tab._global_capabilities[name] = GlobalCapabilities(
                         False, allowed_local_optimizers=('trust_sr1',), default_local_optimizer='trust_sr1')
@@ -188,7 +186,8 @@ class PyDockBackendTests(unittest.TestCase):
                     discovery.stop()
                     if found:
                         discovery._complete(dict(global_optimizers=['pso', 'monte_carlo'],
-                                                 local_optimizers=['bfgs', 'trust_sr1']), '')
+                                                 local_optimizers=['bfgs', 'trust_sr1'],
+                                                 scorers=['vina', 'vinardo', 'default']), '')
                     else:
                         discovery._complete(None, 'Capability check timed out.')
                     self.assertTrue(tab._start_docking_btn.isEnabled(), tab._gradient_note.text())
@@ -196,6 +195,70 @@ class PyDockBackendTests(unittest.TestCase):
                 finally:
                     self.destroy_probe_tab(tab)
                     self.destroy_probe_tab(discovery)
+
+    @unittest.skipUnless(importlib.util.find_spec('pydock') and importlib.util.find_spec('torch'),
+                         'PyDock Torch is not installed')
+    def test_discovered_builtin_scorer_reaches_search_and_rescoring_workers(self):
+        from pydock.scoring import scoring_names
+
+        if 'rfscore_v3' not in scoring_names():
+            self.skipTest('RF-Score V3 is not installed')
+        with patch.object(docking_module, '_backend_catalog', None):
+            self.docking(global_optimizer='pso', local_optimizer=None, scoring='rfscore_v3', rescoring='rfscore_v3')
+
+        window = SimpleNamespace(_output_directory=self.output, _protein_parser=Mock(), _docking_worker=None,
+                                 _ligand_pdbqt_files=[self.ligand], _ligand_smiles_list=['C'], _results_tab=Mock(),
+                                 _show_warning=Mock(), _show_error=Mock(), _show_info=Mock())
+        window._protein_parser.get_generated_pdbqt_path.return_value = self.receptor
+        window._protein_parser.get_generated_docking_range.return_value = [[3, 0, 0], [6, 6, 6]]
+        with (patch.object(docking_module, '_backend_catalog', None),
+              patch.object(self.app, '_bfee_backend_registry_discovery', None, create=True)):
+            tab = DockingTab(window)
+            discovery = self.app._bfee_backend_registry_discovery
+            try:
+                tab._scoring_combo.setCurrentText('vinardo')
+                tab._rescoring_combo.setCurrentText('vinardo')
+                self.wait_for_registry()
+                self.wait_for_probes(tab)
+                for combo in (tab._scoring_combo, tab._rescoring_combo):
+                    self.assertEqual(combo.currentText(), 'vinardo')
+                    self.assertGreaterEqual(combo.findText('rfscore_v3'), 0)
+
+                tab._scoring_combo.setCurrentText('rfscore_v3')
+                self.wait_for_probes(tab)
+                self.assertIsNone(tab._local_optimizer_combo.currentData())
+                tab._exhaustiveness_input.setText('3')
+                tab._search_steps_input.setText('2')
+                tab._sub_swarms_input.setText('1')
+                with patch('bfee_docking.tabs.docking_tab.DockingWorker.start'):
+                    tab._start_docking_btn.click()
+                window._show_error.assert_not_called()
+                job = window._docking_worker.docking_instance
+                result, = job.run_docking()
+                self.assertTrue(result['success'], result)
+                self.assertIn('Scoring: rfscore_v3 | Global optimizer: pso | Local optimizer: (none)', result['stdout'])
+                self.assertIsNone(job.get_score_unit())
+                tab._on_local_worker_stopped()
+
+                tab._scoring_combo.setCurrentText('vina')
+                tab._rescoring_check.click()
+                tab._rescoring_combo.setCurrentText('rfscore_v3')
+                self.assertEqual(tab._local_optimizer_combo.currentData(), 'bfgs')
+                tab._generate_server_inputs_btn.click()
+                window._show_error.assert_not_called()
+                package, = self.output.glob('result/pydock_job-*')
+                run = subprocess.run([sys.executable, '-m', 'bfee_job._pydock_server_run'], cwd=package,
+                                     capture_output=True, timeout=45)
+                log = (package / 'results/ligand_0001_log.txt').read_text(encoding='utf-8')
+                self.assertEqual(run.returncode, 0, log)
+                self.assertIn('Local optimizer: bfgs', log)
+                self.assertIn('Final rescoring: rfscore_v3', log)
+                result, = job.load_pydock_results(package)
+                self.assertTrue(result['success'], result)
+                self.assertIsNone(job.get_score_unit())
+            finally:
+                self.destroy_probe_tab(tab)
+                self.destroy_probe_tab(discovery)
 
     def test_optional_backend_rescoring_controls(self):
         tab = DockingTab(SimpleNamespace(_docking_worker=None))
@@ -461,6 +524,14 @@ class NichesOnly(DefaultsOnly):
                     imported, = job.load_pydock_results(package)
                     self.assertTrue(imported['success'], imported)
 
+    def wait_for_registry(self):
+        discovery = getattr(self.app, '_bfee_backend_registry_discovery', None)
+        if discovery is not None:
+            deadline = time.monotonic() + 35
+            while discovery.pending and time.monotonic() < deadline:
+                QTest.qWait(20)
+            self.assertFalse(discovery.pending)
+
     def wait_for_probes(self, tab):
         deadline = time.monotonic() + 35
         while tab._gradient_probes and time.monotonic() < deadline:
@@ -472,8 +543,9 @@ class NichesOnly(DefaultsOnly):
         with patch.object(docking_module, 'scoring_options', side_effect=lambda engine: (
                 ('vina', *scorers) if engine == DEFAULT_ENGINE else get_options(engine))):
             tab = DockingTab(SimpleNamespace(_docking_worker=None))
-        self.addCleanup(self.destroy_probe_tab, tab)
-        self.wait_for_probes(tab)
+            self.addCleanup(self.destroy_probe_tab, tab)
+            self.wait_for_registry()
+            self.wait_for_probes(tab)
         return tab
 
     @staticmethod
@@ -616,8 +688,8 @@ class NichesOnly(DefaultsOnly):
     def test_registry_probe_reaped_when_owner_destroyed_before_app_quit(self):
         from bfee_docking.tabs import docking_tab
 
-        with patch.object(docking_tab, 'OPTIMIZER_REGISTRY_PROBE', 'import time; time.sleep(60)'):
-            discovery = docking_tab._OptimizerRegistryDiscovery(self.app)
+        with patch.object(docking_tab, 'BACKEND_REGISTRY_PROBE', 'import time; time.sleep(60)'):
+            discovery = docking_tab._BackendRegistryDiscovery(self.app)
         self.addCleanup(self.destroy_probe_tab, discovery)
         process, = discovery._probes
         self.assertTrue(process.waitForStarted(5000))
@@ -816,16 +888,51 @@ class NichesOnly(DefaultsOnly):
                     self.assertEqual(build_global(name)[0].niches, 4)
             self.assertEqual(build_global('pso', niches=3)[0].niches, 3)
 
+    @unittest.skipUnless(importlib.util.find_spec('pydock') and importlib.util.find_spec('torch'),
+                         'PyDock Torch is not installed')
+    def test_registry_probe_keeps_builtin_scorers_and_filters_duplicate_entry_points(self):
+        from pydock.scoring import scoring_names
+        from bfee_docking.optimizer_policy import BACKEND_REGISTRY_PROBE
+
+        installed = scoring_names()
+        # Use real metadata in the subprocess. Factories need not be imported to list names.
+        for index in (1, 2):
+            meta = self.root / f'registry_demo{index}-1.0.dist-info'
+            meta.mkdir()
+            (meta / 'METADATA').write_text(f'Metadata-Version: 2.1\nName: registry-demo{index}\nVersion: 1.0\n')
+            (meta / 'entry_points.txt').write_text(
+                '[pydock.scorers]\nregistry_duplicate = absent_plugin:factory\n'
+                'vina = absent_plugin:factory\nrfscore_v3 = absent_plugin:factory\n'
+                + ('registry_unique = absent_plugin:factory\n' if index == 1 else ''))
+        env = {**os.environ, 'PYTHONPATH': os.pathsep.join(filter(None, (str(self.root), os.getenv('PYTHONPATH'))))}
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                prelude = ('import pydock.scoring as scoring\n'
+                           'if hasattr(scoring, "scoring_supports_gradients"):\n'
+                           '    del scoring.scoring_supports_gradients\n') if legacy else ''
+                result = subprocess.run([sys.executable, '-c', prelude + BACKEND_REGISTRY_PROBE],
+                                        env=env, capture_output=True, check=True, timeout=30)
+                registry = json.loads(result.stdout)
+                self.assertIn('pso', registry['global_optimizers'])
+                self.assertIn('bfgs', registry['local_optimizers'])
+                self.assertIn('vina', registry['scorers'])
+                self.assertIn('registry_unique', registry['scorers'])
+                self.assertNotIn('registry_duplicate', registry['scorers'])
+                if not legacy:
+                    self.assertEqual('rfscore_v3' in registry['scorers'], 'rfscore_v3' in installed)
+
     def test_duplicate_plugins_are_excluded_with_an_explanation(self):
         def metadata(*, group):
             return [SimpleNamespace(name='duplicate'), SimpleNamespace(name='duplicate')]
 
         docking_module._backend_plugins.cache_clear()
         self.addCleanup(docking_module._backend_plugins.cache_clear)
-        with patch.object(docking_module, 'entry_points', side_effect=metadata):
+        with (patch.object(docking_module, 'entry_points', side_effect=metadata),
+              patch.object(importlib.util, 'find_spec', return_value=None)):
             tab = DockingTab(SimpleNamespace(_docking_worker=None))
             self.addCleanup(self.destroy_probe_tab, tab)
             for combo, kwarg in ((tab._scoring_combo, 'scoring'),
+                                 (tab._rescoring_combo, 'rescoring'),
                                  (tab._local_optimizer_combo, 'local_optimizer'),
                                  (tab._global_optimizer_combo, 'global_optimizer')):
                 self.assertEqual(combo.findText('duplicate'), -1)

@@ -27,15 +27,16 @@ import rdkit.ML.Cluster.Butina
 
 from . import flexible_pose, pydock_server, third_party_tools
 from ._pydock_server_run import worker_args
-from .optimizer_policy import OPTIMIZER_REGISTRY_PROBE, GUI_GLOBAL_CAPABILITIES
+from .optimizer_policy import BACKEND_REGISTRY_PROBE, GUI_GLOBAL_CAPABILITIES
 from .pymol_viewer import launch_pymol as _launch_pymol
 
 DEFAULT_ENGINE = "pydock"
 DEFAULT_SEARCH_STEPS = 24
-PYDOCK_SCORERS = ('vina', 'vinardo')
+PYDOCK_VINA_SCORERS = ('vina', 'vinardo', 'default')
 # Fallback while backend discovery is pending or the optional backend is absent.
-_optimizer_catalog = None
-_OPTIMIZER_FALLBACKS = {'global_optimizers': tuple(GUI_GLOBAL_CAPABILITIES), 'local_optimizers': ('bfgs',)}
+_backend_catalog = None
+_BACKEND_FALLBACKS = {'global_optimizers': tuple(GUI_GLOBAL_CAPABILITIES), 'local_optimizers': ('bfgs',),
+                      'scorers': PYDOCK_VINA_SCORERS}
 DOCKING_ENGINES = (DEFAULT_ENGINE, "smina", "vina-new", "qvina2", "qvinaw", "vina-classic", "DSDP", "gnina")
 SCORING_ENGINES = frozenset((DEFAULT_ENGINE, "smina", "vina-new", "gnina"))
 FLEXIBLE_ENGINES = frozenset((DEFAULT_ENGINE, "smina", "gnina"))
@@ -64,46 +65,46 @@ def _check_backend_choice(group, builtins, choice):
         raise ValueError(f"Unsupported PyDock {group} choice {choice!r}")
 
 
-def set_optimizer_catalog(catalog):
-    if not isinstance(catalog, dict) or catalog.keys() != _OPTIMIZER_FALLBACKS.keys():
+def set_backend_catalog(catalog):
+    if not isinstance(catalog, dict) or catalog.keys() != _BACKEND_FALLBACKS.keys():
         return False
     for names in catalog.values():
         if (not isinstance(names, list) or not names
                 or not all(isinstance(name, str) and name for name in names)):
             return False
-    global _optimizer_catalog
-    _optimizer_catalog = {group: tuple(dict.fromkeys(names)) for group, names in catalog.items()}
+    global _backend_catalog
+    _backend_catalog = {group: tuple(dict.fromkeys(names)) for group, names in catalog.items()}
     return True
 
 
-def pydock_optimizer_builtins(group):
-    return (_optimizer_catalog if _optimizer_catalog is not None else _OPTIMIZER_FALLBACKS)[group]
+def pydock_registered_names(group):
+    return (_backend_catalog if _backend_catalog is not None else _BACKEND_FALLBACKS)[group]
 
 
-def has_optimizer_catalog():
-    return _optimizer_catalog is not None
+def has_backend_catalog():
+    return _backend_catalog is not None
 
 
-def _check_optimizer_choice(group, choice):
-    builtins = pydock_optimizer_builtins(group)
+def _check_pydock_choice(group, choice):
+    registered = pydock_registered_names(group)
     # Direct Python callers can use a new built-in before any Qt tab has loaded its catalog.
-    if (not has_optimizer_catalog() and choice not in backend_options(group, builtins)
+    if (not has_backend_catalog() and choice not in backend_options(group, registered)
             and importlib.util.find_spec('pydock') is not None):
         try:
-            result = subprocess.run([sys.executable, '-c', OPTIMIZER_REGISTRY_PROBE],
+            result = subprocess.run([sys.executable, '-c', BACKEND_REGISTRY_PROBE],
                                     capture_output=True, timeout=30, check=True,
                                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-            set_optimizer_catalog(json.loads(result.stdout))
+            set_backend_catalog(json.loads(result.stdout))
         except (OSError, ValueError, subprocess.SubprocessError):
             pass  # Keep the established unsupported/ambiguous selection diagnostic.
-        builtins = pydock_optimizer_builtins(group)
-    _check_backend_choice(group, builtins, choice)
+        registered = pydock_registered_names(group)
+    _check_backend_choice(group, registered, choice)
 
 
 def scoring_options(engine):
     if engine == DEFAULT_ENGINE:
         # PyDock's 'default' is the same potential as vina.
-        return tuple(name for name in backend_options('scorers', (*PYDOCK_SCORERS, 'default'))
+        return tuple(name for name in backend_options('scorers', pydock_registered_names('scorers'))
                      if name != 'default')
     return ('vina', 'vinardo') if engine in SCORING_ENGINES else ('vina',)
 
@@ -216,13 +217,13 @@ class Docking:
             if engine != DEFAULT_ENGINE:
                 raise ValueError('Rescoring is only supported with BFEE-Docking-Backend.')
             if not server_job:
-                _check_backend_choice('scorers', (*PYDOCK_SCORERS, 'default'), rescoring)
+                _check_pydock_choice('scorers', rescoring)
         self._rescoring = rescoring
 
         # Validate and store scoring function based on engine
         if engine == DEFAULT_ENGINE:
             if not server_job:  # Imported results can come from a server-only scoring plugin.
-                _check_backend_choice('scorers', (*PYDOCK_SCORERS, 'default'), scoring)
+                _check_pydock_choice('scorers', scoring)
             self._scoring = scoring
         elif engine in SCORING_ENGINES:
             if scoring not in scoring_options(engine):
@@ -238,13 +239,13 @@ class Docking:
         if engine == DEFAULT_ENGINE:
             if device not in ('cpu', 'cuda'):
                 raise ValueError("device must be 'cpu' or 'cuda'")
-            _check_optimizer_choice('global_optimizers', global_optimizer)
+            _check_pydock_choice('global_optimizers', global_optimizer)
             if local_optimizer is None:
                 caps = GUI_GLOBAL_CAPABILITIES.get(global_optimizer)
                 if caps is not None and caps.uses_local_optimizer:
                     raise ValueError(f'Global optimizer {global_optimizer!r} requires a local optimizer.')
             else:
-                _check_optimizer_choice('local_optimizers', local_optimizer)
+                _check_pydock_choice('local_optimizers', local_optimizer)
         if niches is not None:
             if engine != DEFAULT_ENGINE:
                 raise ValueError('Sub-swarms is only supported with BFEE-Docking-Backend.')
@@ -934,7 +935,7 @@ class Docking:
     
     def get_score_unit(self) -> str | None:
         # Match PyDock's VINA_NAMES without loading the backend into Qt.
-        if self._engine == DEFAULT_ENGINE and (self._rescoring or self._scoring) not in (*PYDOCK_SCORERS, 'default'):
+        if self._engine == DEFAULT_ENGINE and (self._rescoring or self._scoring) not in PYDOCK_VINA_SCORERS:
             return None
         return 'kcal/mol'
 

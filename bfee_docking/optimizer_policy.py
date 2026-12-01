@@ -17,10 +17,29 @@ with os.fdopen(os.dup(1), 'w', encoding='ascii') as reply:
         answer = f'{type(exc).__name__}: {exc}'[:240]
     json.dump(answer, reply)
 '''
-OPTIMIZER_REGISTRY_PROBE = CAPABILITY_PROBE_SCRIPT % (
-    'from pydock.optimization.registry import global_optimizers, local_optimizers\n'
-    '        answer = dict(global_optimizers=sorted(global_optimizers.factories),\n'
-    '                      local_optimizers=sorted(local_optimizers.factories))')
+BACKEND_REGISTRY_PROBE = CAPABILITY_PROBE_SCRIPT % '''\
+from collections import Counter
+        from importlib.metadata import entry_points
+        from pydock import scoring
+        from pydock.optimization.registry import global_optimizers, local_optimizers
+        from pydock.scoring.registry import VINA_NAMES
+        query_gradients = getattr(scoring, 'scoring_supports_gradients', None)
+        providers = Counter(ep.name for ep in entry_points(group='pydock.scorers'))
+        scorers = []
+        for name in scoring.scoring_names():
+            if providers[name] > 1 and name not in VINA_NAMES:
+                # The old registry had no other built-ins and no capability query.
+                if query_gradients is None:
+                    continue
+                # Built-ins win over overlapping entry points. Ambiguous plugin-only
+                # names fail the query without loading a factory.
+                try:
+                    query_gradients(name)
+                except ValueError:
+                    continue
+            scorers.append(name)
+        answer = dict(global_optimizers=sorted(global_optimizers.factories),
+                      local_optimizers=sorted(local_optimizers.factories), scorers=scorers)'''
 
 
 @dataclass(frozen=True)
