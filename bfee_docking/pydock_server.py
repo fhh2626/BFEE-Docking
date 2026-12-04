@@ -31,12 +31,19 @@ def generate(job):
         (root / 'docking_config.json').write_text(json.dumps(config, indent=2, allow_nan=False), encoding='utf-8')
         with (root / 'index.csv').open('w', newline='', encoding='utf-8') as stream:
             index = csv.writer(stream)
-            index.writerow(['Filename', 'OriginalPath', 'SMILES', 'SHA256'])
-            for i, (path, smiles) in enumerate(zip(job._ligand_pdbqts, job._ligand_smiles, strict=True), 1):
+            index.writerow(['Filename', 'OriginalPath', 'SMILES', 'SHA256', 'Chemistry', 'ChemistrySHA256'])
+            for i, (path, smiles, chemistry) in enumerate(
+                    zip(job._ligand_pdbqts, job._ligand_smiles, job._ligand_chemistry, strict=True), 1):
                 name = f'ligand_{i:04d}.pdbqt'
                 dest = root / 'ligands' / name
                 shutil.copyfile(path, dest)
-                index.writerow([name, str(path), smiles, digest(dest)])
+                chemistry_name = chemistry_digest = ''
+                if chemistry is not None:
+                    chemistry_name = f'ligand_{i:04d}{chemistry.suffix.lower()}'
+                    chemistry_dest = root / 'ligands' / chemistry_name
+                    shutil.copyfile(chemistry, chemistry_dest)
+                    chemistry_digest = digest(chemistry_dest)
+                index.writerow([name, str(path), smiles, digest(dest), chemistry_name, chemistry_digest])
         (root / 'run_pydock.sh').write_text('#!/bin/sh\nset -eu\ncd "$(dirname "$0")"\n'
                                            'exec "${PYTHON:-python}" -m bfee_job._pydock_server_run\n',
                                            newline='\n', encoding='utf-8')

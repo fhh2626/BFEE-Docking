@@ -14,7 +14,7 @@ from PySide6.QtCore import QObject, QCoreApplication, QLocale, QProcess, QProces
 from .. import docking
 from ..optimizer_policy import (
     BACKEND_REGISTRY_PROBE, CAPABILITY_PROBE_SCRIPT, DEFAULT_GLOBAL, FALLBACK_GLOBAL,
-    GUI_GLOBAL_CAPABILITIES, GlobalCapabilities,
+    GUI_GLOBAL_CAPABILITIES, GlobalCapabilities, LOCAL_OPTIMIZER_UNAVAILABLE,
 )
 
 _SERVER_ONLY = frozenset(('DSDP', 'gnina'))
@@ -47,6 +47,9 @@ _OPTIMIZER_PROBE_SCRIPT = CAPABILITY_PROBE_SCRIPT % (
     'from dataclasses import asdict\n'
     '        from bfee_docking.optimizer_policy import describe_gui_global\n'
     '        answer = asdict(describe_gui_global(sys.argv[1]))')
+_LOCAL_GRADIENT_PROBE_SCRIPT = CAPABILITY_PROBE_SCRIPT % (
+    'from bfee_docking.optimizer_policy import local_requires_gradients\n'
+    '        answer = local_requires_gradients(sys.argv[1])')
 
 
 def _stop_gradient_probes(probes):
@@ -119,13 +122,14 @@ class DockingTab(QWidget):
         self._engine_scoring = {}
         self._search_profile = None
         self._gradient_cache = dict.fromkeys(docking.PYDOCK_VINA_SCORERS, True)  # Backend's built-in Vina family.
+        self._local_gradient_cache = {'bfgs': True}
         self._gradient_probes = probes = {}
         self.destroyed.connect(lambda: _stop_gradient_probes(probes))
         QCoreApplication.instance().aboutToQuit.connect(self._on_app_quit)
         self._has_backend = all(importlib.util.find_spec(name) is not None for name in ('pydock', 'torch'))
         self._global_capabilities = {} if self._has_backend else GUI_GLOBAL_CAPABILITIES.copy()
         self._preferred_global = DEFAULT_GLOBAL
-        self._preferred_local = GUI_GLOBAL_CAPABILITIES[DEFAULT_GLOBAL].default_local_optimizer
+        self._preferred_local = 'bfgs'
         self._scorer_ready = True
         self._setup_ui()
         self._discover_backend_options()
@@ -373,7 +377,6 @@ class DockingTab(QWidget):
         self._refresh_scorer()
 
     def _on_local_optimizer_changed(self):
-        self._preferred_global = self._global_optimizer_combo.currentData()
         self._preferred_local = self._local_optimizer_combo.currentData()
         self._refresh_scorer()
 
@@ -418,21 +421,25 @@ class DockingTab(QWidget):
         backend = self._engine_combo.currentData() == docking.DEFAULT_ENGINE
         has_gradients = self._gradient_cache.get(scorer)
         target = None
-        waiting_for_catalog = False
+        if backend and not self._has_backend and scorer in docking.PYDOCK_VINA_SCORERS:
+            has_gradients = True
         if backend:
             caps = self._global_capabilities.get(self._preferred_global)
             if has_gradients is None:
                 target = ('scorer', scorer)
             elif caps is None:
                 target = ('optimizer', self._preferred_global)
+            elif not has_gradients and any(name not in self._local_gradient_cache
+                                           for name in self._local_optimizer_labels):
+                target = ('local', next(
+                    name for name in self._local_optimizer_labels if name not in self._local_gradient_cache))
             else:
-                discovery = getattr(QCoreApplication.instance(), '_bfee_backend_registry_discovery', None)
-                # Do not save a fallback choice while declared local optimizers might still be discovered.
-                waiting_for_catalog = (has_gradients and discovery is not None and discovery.pending
-                                       and any(name not in self._local_optimizer_labels
-                                               for name in (caps.allowed_local_optimizers or ())))
-                if (not waiting_for_catalog and not caps.local_choices(has_gradients, self._local_optimizer_labels)
-                        and FALLBACK_GLOBAL not in self._global_capabilities
+                local_capabilities = {name: self._local_gradient_cache.get(name)
+                                      for name in self._local_optimizer_labels}
+                current_choices = caps.local_choices(has_gradients, local_capabilities)
+                if self._preferred_global == 'monte_carlo':
+                    current_choices = tuple(name for name in current_choices if name == 'bfgs')
+                if (not current_choices and FALLBACK_GLOBAL not in self._global_capabilities
                         and self._global_optimizer_combo.findData(FALLBACK_GLOBAL) >= 0):
                     target = ('optimizer', FALLBACK_GLOBAL)
         probes = self._gradient_probes
@@ -441,31 +448,37 @@ class DockingTab(QWidget):
                 probes[process] = None  # Keep tracking it for teardown until it exits.
                 process.kill()
         if target is None:
-            if waiting_for_catalog:
-                self._apply_compatibility(None, 'Discovering local optimizers…', allow_global=True)
-            else:
-                self._apply_compatibility(has_gradients if backend else True)
+            self._apply_compatibility(has_gradients if backend else True)
             return
         kind, name = target
-        check = 'gradients' if kind == 'scorer' else 'optimizer capabilities'
+        check = {'scorer': 'gradients', 'local': 'gradient requirements', 'optimizer': 'optimizer capabilities'}[kind]
         self._apply_compatibility(None, f'Checking {check} for {name}…', allow_global=kind == 'optimizer')
         if target in probes.values():
             return
         def completed(answer, reason):
             if kind == 'scorer' and isinstance(answer, bool):
                 self._gradient_cache[name] = answer
+            elif kind == 'local' and isinstance(answer, bool):
+                self._local_gradient_cache[name] = answer
             elif kind == 'optimizer' and isinstance(answer, dict):
                 try:
                     self._global_capabilities[name] = GlobalCapabilities(**answer)
                 except (TypeError, ValueError) as exc:
                     reason = str(exc)
-            if (name not in (self._gradient_cache if kind == 'scorer' else self._global_capabilities)):
+            cache = {'scorer': self._gradient_cache, 'local': self._local_gradient_cache,
+                     'optimizer': self._global_capabilities}[kind]
+            if kind == 'local' and name not in cache:
+                # A broken optional refinement plugin must not block standalone search or
+                # other local optimizers. Treat it as unavailable and leave it out.
+                cache[name] = LOCAL_OPTIMIZER_UNAVAILABLE
+            if name not in cache:
                 self._apply_compatibility(None, f'Cannot check {check} for {name}: {reason or "No valid capability response."}',
                                           allow_global=kind == 'optimizer')
             else:
                 self._refresh_scorer()
 
-        script = _GRADIENT_PROBE_SCRIPT if kind == 'scorer' else _OPTIMIZER_PROBE_SCRIPT
+        script = {'scorer': _GRADIENT_PROBE_SCRIPT, 'local': _LOCAL_GRADIENT_PROBE_SCRIPT,
+                  'optimizer': _OPTIMIZER_PROBE_SCRIPT}[kind]
         self._start_backend_probe(self, probes, target, script, completed)
 
     @staticmethod
@@ -523,8 +536,15 @@ class DockingTab(QWidget):
         global_combo, local_combo = self._global_optimizer_combo, self._local_optimizer_combo
         ready = has_gradients is not None
         if ready and self._engine_combo.currentData() == docking.DEFAULT_ENGINE:
-            choices = {name: caps.local_choices(has_gradients, self._local_optimizer_labels)
+            if self._preferred_global not in self._global_capabilities:
+                self._apply_compatibility(None, 'Optimizer capabilities are not available.', allow_global=True)
+                return
+            local_capabilities = {name: self._local_gradient_cache.get(name)
+                                  for name in self._local_optimizer_labels}
+            choices = {name: caps.local_choices(has_gradients, local_capabilities)
                        for name, caps in self._global_capabilities.items()}
+            if 'monte_carlo' in choices:
+                choices['monte_carlo'] = tuple(name for name in choices['monte_carlo'] if name == 'bfgs')
             wanted = self._preferred_global
             effective = wanted if choices[wanted] else FALLBACK_GLOBAL
             allowed = choices.get(effective, ())
@@ -532,9 +552,6 @@ class DockingTab(QWidget):
                 self._apply_compatibility(None, 'No compatible fallback optimizer is available.', allow_global=True)
                 return
             local = self._global_capabilities[effective].choose_local(self._preferred_local, allowed)
-            # Under a compatible scorer, keep only preferences supported by the chosen algorithm.
-            if has_gradients and effective == wanted:
-                self._preferred_local = local
             # Block signals so a compatibility fallback never replaces the user's preferences.
             with QSignalBlocker(global_combo), QSignalBlocker(local_combo):
                 selectable = 0
@@ -546,12 +563,14 @@ class DockingTab(QWidget):
                 global_combo.setCurrentIndex(global_combo.findData(effective))
                 local_combo.clear()
                 for name in allowed:
-                    local_combo.addItem('None' if name is None else self._local_optimizer_labels[name], name)
+                    local_combo.addItem('None' if name is None else self._local_optimizer_labels.get(name, name), name)
                 local_combo.setCurrentIndex(allowed.index(local))
             global_combo.setEnabled(selectable > 1)
             local_combo.setEnabled(len(allowed) > 1)
             if not has_gradients:
-                note = 'This scoring function has no coordinate gradients. Local optimization is unavailable.'
+                note = ('This scoring function has no coordinate gradients. Only gradient-free local optimizers are available.'
+                        if any(name is not None for name in allowed) else
+                        'This scoring function has no coordinate gradients. Local optimization is unavailable.')
             if effective != wanted:
                 note += (' ' if note else '') + f'Using {global_combo.currentText()} because the selected optimizer is incompatible.'
         else:

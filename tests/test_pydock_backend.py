@@ -1,5 +1,7 @@
+import csv
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -53,6 +55,36 @@ class PyDockBackendTests(unittest.TestCase):
         return Docking(self.receptor, [self.ligand], ['C'], [[3, 0, 0], [6, 6, 6]],
                        exhaustiveness=2, num_modes=2, output_dir=self.output, **kwargs)
 
+    def choose_local(self, tab, text):
+        combo = tab._local_optimizer_combo
+        index = combo.findText(text)
+        self.assertGreaterEqual(index, 0, text)
+        combo.setCurrentIndex(index)
+
+    def make_chemistry_ligand(self, smiles='CCO', base_name='ethanol'):
+        from bfee_docking.drug_file_parser import DrugFileParser
+        from bfee_docking import third_party_tools
+
+        output = self.root / f'prepared-{base_name}'
+        output.mkdir()
+        result = DrugFileParser._convert_task_to_pdbqt({
+            'smiles': smiles, 'mol_idx': 0, 'prot_idx': 0, 'base_name': base_name,
+            'output_dir': str(output), 'obabel_path': str(third_party_tools.get_obabel_executable()),
+            'task_id': 0,
+        })
+        self.assertTrue(result['success'], result['error'])
+        pdbqt = Path(result['pdbqt_path'])
+        chemistry = pdbqt.with_suffix('.sdf')
+        self.assertTrue(chemistry.is_file())
+        return pdbqt, chemistry
+
+    def write_rtm_receptor(self):
+        receptor = self.root / 'rtm_receptor.pdbqt'
+        receptor.write_text(pdbqt_atom(1, 'CA', (1, 0, 0), 'C', 'ALA')
+                            + pdbqt_atom(2, 'CB', (2, 1, 0), 'C', 'ALA')
+                            + pdbqt_atom(3, 'O', (3, 0, 0), 'O', 'ALA'), encoding='ascii')
+        return receptor
+
     def test_server_format_and_imported_units_follow_final_scorer(self):
         from bfee_docking._pydock_server_run import digest, receipt
 
@@ -90,14 +122,54 @@ class PyDockBackendTests(unittest.TestCase):
                     self.assertTrue(result['success'], result)
                     self.assertIsNone(reader.get_score_unit())
 
+    def test_legacy_server_index_without_chemistry_columns_still_imports(self):
+        from bfee_docking._pydock_server_run import digest, receipt
+
+        root = Path(self.docking(server_job=True).generate_pydock_job_package())
+        index = root / 'index.csv'
+        with index.open(encoding='utf-8', newline='') as stream:
+            rows = list(csv.DictReader(stream))
+        with index.open('w', encoding='utf-8', newline='') as stream:
+            writer = csv.DictWriter(stream, ['Filename', 'OriginalPath', 'SMILES', 'SHA256'])
+            writer.writeheader()
+            writer.writerows({key: row[key] for key in writer.fieldnames} for row in rows)
+        out = root / 'results'
+        out.mkdir()
+        pose = out / 'ligand_0001_out.pdbqt'
+        pose.write_text(pose_model(1, 17.25, self.atom))
+        (out / 'ligand_0001_log.txt').write_text('test log')
+        (out / 'ligand_0001.done').write_text(json.dumps(receipt(
+            [digest(root / 'docking_config.json'), digest(index)], 'ligand_0001.pdbqt', pose, None)))
+        result, = self.docking(server_job=True).load_pydock_results(root)
+        self.assertTrue(result['success'], result)
+
+    def test_server_index_rejects_invalid_chemistry_entries(self):
+        from bfee_docking._pydock_server_run import read_index
+
+        def rows(chemistry, checksum='0' * 64, repeat=False):
+            row = 'ligand_0001.pdbqt,original,C,' + '1' * 64 + f',{chemistry},{checksum}\n'
+            if repeat:
+                row += row.replace('ligand_0001.pdbqt', 'ligand_0002.pdbqt', 1)
+            return 'Filename,OriginalPath,SMILES,SHA256,Chemistry,ChemistrySHA256\n' + row
+
+        index = self.root / 'index.csv'
+        index.write_text(rows('ligand_0001.sdf'), encoding='utf-8')
+        self.assertEqual(len(read_index(self.root)), 1)
+        for text in (rows('../ligand_0001.sdf'), rows('ligand_0001.sdf', ''), rows('ligand_0001.sdf', repeat=True)):
+            with self.subTest(text=text):
+                index.write_text(text, encoding='utf-8')
+                with self.assertRaises(ValueError):
+                    read_index(self.root)
+
     def test_server_generation_without_local_torch(self):
         window = SimpleNamespace(_output_directory=self.output, _protein_parser=Mock(), _docking_worker=None,
                                  _ligand_pdbqt_files=[self.ligand], _ligand_smiles_list=['C'],
                                  _show_warning=Mock(), _show_error=Mock(), _show_info=Mock())
         window._protein_parser.get_generated_pdbqt_path.return_value = self.receptor
         window._protein_parser.get_generated_docking_range.return_value = [[3, 0, 0], [6, 6, 6]]
-        with patch('bfee_docking.tabs.docking_tab.importlib.util.find_spec',
-                   side_effect=lambda name: Mock() if name == 'pydock' else None):
+        with (patch.object(docking_module, '_backend_catalog', None),
+              patch('bfee_docking.tabs.docking_tab.importlib.util.find_spec',
+                    side_effect=lambda name: Mock() if name == 'pydock' else None)):
             tab = DockingTab(window)
             self.addCleanup(self.destroy_probe_tab, tab)
             self.assertTrue(tab._generate_server_inputs_btn.isEnabled())
@@ -105,6 +177,73 @@ class PyDockBackendTests(unittest.TestCase):
         window._show_error.assert_not_called()
         package, = self.output.glob('result/pydock_job-*')
         self.assertTrue((package / 'docking_config.json').is_file())
+
+    @unittest.skipUnless(importlib.util.find_spec('pydock') and importlib.util.find_spec('torch'),
+                         'PyDock Torch is not installed')
+    def test_chemistry_sidecar_reaches_rtmscore_local_and_server_workers(self):
+        from pydock.scoring import scoring_names
+        if 'rtmscore' not in scoring_names():
+            self.skipTest('RTMScore is not installed')
+
+        ligand, chemistry = self.make_chemistry_ligand()
+        receptor = self.write_rtm_receptor()
+        kwargs = dict(protein_pdbqt=receptor, ligand_pdbqts=[ligand], ligand_smiles=['CCO'],
+                      docking_range=[[1, 0, 0], [6, 6, 6]], exhaustiveness=1, num_modes=1,
+                      scoring='rtmscore', output_dir=self.output / 'local', energy_range=3,
+                      global_optimizer='pso', local_optimizer=None, search_steps=1, niches=1)
+        local_job = Docking(**kwargs)
+        local, = local_job.run_docking()
+        self.assertTrue(local['success'], local)
+        self.assertIn('Scoring: rtmscore | Global optimizer: pso | Local optimizer: (none)', local['stdout'])
+        self.assertEqual(len(local['affinities']), 1)
+        self.assertTrue(math.isfinite(local['affinities'][0]))
+        self.assertIsNone(local_job.get_score_unit())
+
+        server_job = Docking(**{**kwargs, 'output_dir': self.output / 'server', 'server_job': True,
+                                'scoring': 'vina', 'rescoring': 'rtmscore'})
+        package = Path(server_job.generate_pydock_job_package())
+        packaged = package / 'ligands' / 'ligand_0001.sdf'
+        self.assertTrue(packaged.is_file())
+        self.assertEqual(packaged.read_bytes(), chemistry.read_bytes())
+        with (package / 'index.csv').open(encoding='utf-8', newline='') as stream:
+            row, = list(csv.DictReader(stream))
+        self.assertEqual(row['Chemistry'], packaged.name)
+        run = subprocess.run([sys.executable, '-m', 'bfee_job._pydock_server_run'], cwd=package,
+                             capture_output=True, timeout=60)
+        log = package / 'results/ligand_0001_log.txt'
+        self.assertEqual(run.returncode, 0, log.read_text(encoding='utf-8', errors='replace'))
+        self.assertIn('Final rescoring: rtmscore', log.read_text(encoding='utf-8', errors='replace'))
+        imported, = server_job.load_pydock_results(package)
+        self.assertTrue(imported['success'], imported)
+        self.assertEqual(len(imported['affinities']), 1)
+        self.assertIsNone(server_job.get_score_unit())
+
+    @unittest.skipUnless(importlib.util.find_spec('pydock') and importlib.util.find_spec('torch'),
+                         'PyDock Torch is not installed')
+    def test_chemistry_sidecars_stay_aligned_for_multiple_ligands(self):
+        from pydock.scoring import scoring_names
+        if 'rtmscore' not in scoring_names():
+            self.skipTest('RTMScore is not installed')
+
+        ethanol, ethanol_sdf = self.make_chemistry_ligand()
+        caffeine, caffeine_sdf = self.make_chemistry_ligand('Cn1c(=O)c2c(ncn2C)n(C)c1=O', 'caffeine')
+        receptor = self.write_rtm_receptor()
+        kwargs = dict(protein_pdbqt=receptor, ligand_pdbqts=[ethanol, caffeine],
+                      ligand_smiles=['CCO', 'Cn1c(=O)c2c(ncn2C)n(C)c1=O'],
+                      docking_range=[[1, 0, 0], [6, 6, 6]], exhaustiveness=1, num_modes=1,
+                      scoring='vina', rescoring='rtmscore', output_dir=self.output / 'multi-local',
+                      energy_range=3, global_optimizer='pso', local_optimizer=None, search_steps=1, niches=1)
+        job = Docking(**kwargs)
+        rows = job.run_docking()
+        self.assertEqual([row['success'] for row in rows], [True, True], rows)
+        self.assertTrue(all(len(row['affinities']) == 1 and math.isfinite(row['affinities'][0]) for row in rows))
+
+        package = Path(Docking(**{**kwargs, 'output_dir': self.output / 'multi-server',
+                                  'server_job': True}).generate_pydock_job_package())
+        with (package / 'index.csv').open(encoding='utf-8', newline='') as stream:
+            first, second = list(csv.DictReader(stream))
+        self.assertEqual((package / 'ligands' / first['Chemistry']).read_bytes(), ethanol_sdf.read_bytes())
+        self.assertEqual((package / 'ligands' / second['Chemistry']).read_bytes(), caffeine_sdf.read_bytes())
 
     @unittest.skipUnless(importlib.util.find_spec('pydock') and importlib.util.find_spec('torch'),
                          'PyDock Torch is not installed')
@@ -136,7 +275,7 @@ class PyDockBackendTests(unittest.TestCase):
                 tab._exhaustiveness_input.setText('4')
                 tab._search_steps_input.setText('3')
                 tab._sub_swarms_input.setText('1')
-                tab._local_optimizer_combo.setCurrentIndex(sr1)
+                self.choose_local(tab, 'Trust-Region SR1')
                 self.assertEqual(tab._search_steps_input.text(), '3')
                 with patch('bfee_docking.tabs.docking_tab.DockingWorker.start'):
                     tab._start_docking_btn.click()
@@ -162,6 +301,62 @@ class PyDockBackendTests(unittest.TestCase):
                 self.destroy_probe_tab(tab)
                 self.destroy_probe_tab(discovery)
 
+    @unittest.skipUnless(importlib.util.find_spec('pydock') and importlib.util.find_spec('torch'),
+                         'PyDock Torch is not installed')
+    def test_discovered_builtin_global_optimizer_reaches_local_and_server_workers(self):
+        from pydock.optimization.registry import global_optimizers
+
+        if 'shade_cmaes' not in global_optimizers.factories:
+            self.skipTest('SHADE/CMA-ES is not installed')
+        window = SimpleNamespace(_output_directory=self.output, _protein_parser=Mock(), _docking_worker=None,
+                                 _ligand_pdbqt_files=[self.ligand], _ligand_smiles_list=['C'], _results_tab=Mock(),
+                                 _show_warning=Mock(), _show_error=Mock(), _show_info=Mock())
+        window._protein_parser.get_generated_pdbqt_path.return_value = self.receptor
+        window._protein_parser.get_generated_docking_range.return_value = [[3, 0, 0], [6, 6, 6]]
+        with (patch.object(docking_module, '_backend_catalog', None),
+              patch.object(self.app, '_bfee_backend_registry_discovery', None, create=True)):
+            tab = DockingTab(window)
+            discovery = self.app._bfee_backend_registry_discovery
+            try:
+                self.wait_for_registry()
+                self.wait_for_probes(tab)
+                index = tab._global_optimizer_combo.findData('shade_cmaes')
+                self.assertGreaterEqual(index, 0)
+                tab._global_optimizer_combo.setCurrentIndex(index)
+                self.wait_for_probes(tab)
+                self.assertTrue(tab._start_docking_btn.isEnabled(), tab._gradient_note.text())
+                self.choose_local(tab, 'None')
+                tab._exhaustiveness_input.setText('1')
+                tab._search_steps_input.setText('1')
+                tab._sub_swarms_input.setText('1')
+                with patch('bfee_docking.tabs.docking_tab.DockingWorker.start'):
+                    tab._start_docking_btn.click()
+                window._show_error.assert_not_called()
+                job = window._docking_worker.docking_instance
+                row, = job.run_docking()
+                self.assertTrue(row['success'], row)
+                self.assertIn('Global optimizer: shade_cmaes | Local optimizer: (none) | Search steps: 1',
+                              row['stdout'])
+                tab._on_local_worker_stopped()
+                old = set(self.output.glob('result/pydock_job-*'))
+                tab._generate_server_inputs_btn.click()
+                window._show_error.assert_not_called()
+                package, = set(self.output.glob('result/pydock_job-*')) - old
+                cfg = json.loads((package / 'docking_config.json').read_text(encoding='utf-8'))
+                self.assertEqual(cfg['global_optimizer'], 'shade_cmaes')
+                self.assertIsNone(cfg['local_optimizer'])
+                self.assertEqual(cfg['niches'], 1)
+                run = subprocess.run([sys.executable, '-m', 'bfee_job._pydock_server_run'], cwd=package,
+                                     capture_output=True, timeout=45)
+                log = (package / 'results/ligand_0001_log.txt').read_text(encoding='utf-8')
+                self.assertEqual(run.returncode, 0, log)
+                self.assertIn('Global optimizer: shade_cmaes | Local optimizer: (none) | Search steps: 1', log)
+                row, = job.load_pydock_results(package)
+                self.assertTrue(row['success'], row)
+            finally:
+                self.destroy_probe_tab(tab)
+                self.destroy_probe_tab(discovery)
+
     def test_delayed_local_discovery_does_not_save_an_automatic_none(self):
         from bfee_docking.optimizer_policy import GlobalCapabilities
         from bfee_docking.tabs import docking_tab
@@ -174,15 +369,15 @@ class PyDockBackendTests(unittest.TestCase):
                                side_effect=lambda group: {name: 1} if group == 'global_optimizers' else {}),
                   patch.object(docking_tab.importlib.util, 'find_spec', return_value=Mock()),
                   patch.object(docking_tab, 'BACKEND_REGISTRY_PROBE', 'import time; time.sleep(60)'),
-                  patch.object(docking_tab, '_OPTIMIZER_PROBE_SCRIPT', 'import time; time.sleep(60)')):
+                  patch.object(docking_tab, '_OPTIMIZER_PROBE_SCRIPT',
+                               'print({"requires_local_optimizer": False})')):
                 tab = DockingTab(SimpleNamespace(_docking_worker=None))
                 discovery = self.app._bfee_backend_registry_discovery
                 try:
-                    tab._global_capabilities[name] = GlobalCapabilities(
-                        False, allowed_local_optimizers=('trust_sr1',), default_local_optimizer='trust_sr1')
+                    tab._global_capabilities[name] = GlobalCapabilities(False)
                     tab._global_optimizer_combo.setCurrentIndex(tab._global_optimizer_combo.findData(name))
-                    self.assertFalse(tab._start_docking_btn.isEnabled())
-                    self.assertFalse(tab._generate_server_inputs_btn.isEnabled())
+                    self.assertTrue(tab._start_docking_btn.isEnabled())
+                    self.assertTrue(tab._generate_server_inputs_btn.isEnabled())
                     discovery.stop()
                     if found:
                         discovery._complete(dict(global_optimizers=['pso', 'monte_carlo'],
@@ -190,8 +385,11 @@ class PyDockBackendTests(unittest.TestCase):
                                                  scorers=['vina', 'vinardo', 'default']), '')
                     else:
                         discovery._complete(None, 'Capability check timed out.')
+                    self.wait_for_probes(tab)
                     self.assertTrue(tab._start_docking_btn.isEnabled(), tab._gradient_note.text())
-                    self.assertEqual(tab._local_optimizer_combo.currentData(), 'trust_sr1' if found else None)
+                    self.assertEqual(tab._local_optimizer_combo.currentData(), 'bfgs')
+                    self.assertEqual(tab._preferred_local, 'bfgs')
+                    self.assertEqual(tab._local_optimizer_combo.findData('trust_sr1') >= 0, found)
                 finally:
                     self.destroy_probe_tab(tab)
                     self.destroy_probe_tab(discovery)
@@ -306,7 +504,7 @@ class PyDockBackendTests(unittest.TestCase):
         tab._scoring_combo.setCurrentText('vinardo')
         self.assertEqual(budget(), edited_budget)
 
-        tab._local_optimizer_combo.setCurrentText('None')
+        self.choose_local(tab, 'None')
         tab._global_optimizer_combo.setCurrentText('Monte Carlo')
         self.assertEqual(tab._local_optimizer_combo.currentData(), 'bfgs')
         self.assertEqual(tab._local_optimizer_combo.findText('None'), -1)
@@ -315,6 +513,7 @@ class PyDockBackendTests(unittest.TestCase):
         self.assertEqual(budget(), monte_carlo_budget)
 
         tab._global_optimizer_combo.setCurrentText('PSO')
+        self.assertIsNone(tab._local_optimizer_combo.currentData())
         for field, value in zip(fields, edited_budget):
             field.setText(value)
         tab._engine_combo.setCurrentText('DSDP')
@@ -339,7 +538,7 @@ class PyDockBackendTests(unittest.TestCase):
         tab._engine_combo.setCurrentIndex(tab._engine_combo.findData(DEFAULT_ENGINE))
         tab._global_optimizer_combo.setCurrentText('PSO')
         self.wait_for_probes(tab)
-        tab._local_optimizer_combo.setCurrentText('BFGS')
+        self.choose_local(tab, 'BFGS')
         tab._device_combo.setCurrentText('CPU')
         for field in (tab._search_steps_input, tab._sub_swarms_input):
             old_value = field.text()
@@ -366,88 +565,7 @@ class PyDockBackendTests(unittest.TestCase):
 
     @unittest.skipUnless(importlib.util.find_spec('pydock') and importlib.util.find_spec('torch'),
                          'PyDock Torch is not installed')
-    def test_metadata_plugins_reach_worker_and_keep_score_unitless(self):
-        from bfee_docking import _pydock_worker
-        from pydock.optimization import registry as optimizers
-        from pydock.scoring import registry as scorers
-        from pydock.scoring.base import ScoringModel
-
-        class CustomScore(ScoringModel):
-            supports_gradients = True
-
-            def forward(self, batch):
-                return batch.coords.square().sum(dim=(-1, -2))
-
-        scorer = Mock(side_effect=lambda system: CustomScore(), supports_gradients=True)
-        global_opt = Mock(side_effect=optimizers._pso)
-        local_opt = Mock(side_effect=optimizers.BFGSOptimizer)
-        entries = {
-            'pydock.scorers': [Mock(load=Mock(return_value=scorer))],
-            'pydock.global_optimizers': [Mock(load=Mock(return_value=global_opt))],
-            'pydock.local_optimizers': [Mock(load=Mock(return_value=local_opt)),
-                                        Mock(load=Mock(return_value=local_opt))],
-        }
-        for group in entries.values():
-            group[0].name = '-plugin'
-        entries['pydock.local_optimizers'][1].name = 'None'
-
-        def metadata(*, group, name=None):
-            return tuple(ep for ep in entries[group] if name is None or ep.name == name)
-
-        def run_worker(cmd, **kwargs):
-            self.assertEqual('--niches' in cmd, '--global_optimizer=pso' in cmd)
-            with patch.object(_pydock_worker, '_configure_device', return_value=('cpu', 'CPU')):
-                _pydock_worker.main(cmd[3:])
-            return subprocess.CompletedProcess(cmd, 0, '', '')
-
-        window = SimpleNamespace(_output_directory=self.output, _protein_parser=Mock(), _docking_worker=None,
-                                 _ligand_pdbqt_files=[self.ligand], _ligand_smiles_list=['C'], _results_tab=Mock())
-        window._protein_parser.get_generated_pdbqt_path.return_value = self.receptor
-        window._protein_parser.get_generated_docking_range.return_value = [[3, 0, 0], [6, 6, 6]]
-        docking_module._backend_plugins.cache_clear()
-        self.addCleanup(docking_module._backend_plugins.cache_clear)
-        with (patch.object(docking_module, 'entry_points', side_effect=metadata),
-              patch.object(optimizers, 'entry_points', side_effect=metadata),
-              patch.object(scorers, 'entry_points', side_effect=metadata),
-              patch('bfee_docking.tabs.docking_tab.DockingWorker.start'),
-              patch('bfee_docking.docking.subprocess.run', side_effect=run_worker)):
-            tab = DockingTab(window)
-            self.addCleanup(self.destroy_probe_tab, tab)
-            tab._global_optimizer_combo.setCurrentText('PSO')
-            self.wait_for_probes(tab)
-            self.assertGreaterEqual(tab._local_optimizer_combo.findData('None'), 0)
-            # This optimizer's entry point also exists only in the mocked process.
-            from bfee_docking.optimizer_policy import GlobalCapabilities
-            tab._global_capabilities['-plugin'] = GlobalCapabilities(False)
-            # This test registers its plugin only in-process; the probe normally runs in another interpreter.
-            tab._gradient_cache['-plugin'] = scorers.scoring_supports_gradients('-plugin')
-            tab._scoring_combo.setCurrentText('-plugin')
-            for local_name in ('None', '-plugin'):
-                with self.subTest(local_name=local_name):
-                    if local_name == '-plugin':
-                        tab._global_optimizer_combo.setCurrentIndex(tab._global_optimizer_combo.findData('-plugin'))
-                    tab._local_optimizer_combo.setCurrentIndex(tab._local_optimizer_combo.findData(local_name))
-                    tab._exhaustiveness_input.setText('1')
-                    tab._search_steps_input.setText('1')
-                    window._docking_worker = None
-                    tab.start_docking()
-                    instance = window._docking_worker.docking_instance
-                    result, = instance.run_docking()
-                    self.assertTrue(result['success'], result)
-                    results_tab = ResultsTab(SimpleNamespace(_docking_instance=instance))
-                    self.addCleanup(results_tab.close)
-                    self.assertRegex(results_tab._pose_combo.currentText(), r'^0 \(-?\d+\.\d\d\)$')
-                    local_opt.assert_called_once_with()
-                    local_opt.reset_mock()
-        global_opt.assert_called_once_with()
-        self.assertEqual(scorer.call_count, 2)
-
-    @unittest.skipUnless(importlib.util.find_spec('pydock') and importlib.util.find_spec('torch'),
-                         'PyDock Torch is not installed')
     def test_declared_search_parameters_control_gui_and_both_worker_paths(self):
-        from pydock import optimization
-        if not hasattr(optimization, 'describe_global_optimizer'):
-            self.skipTest('PyDock search parameter capabilities are not installed')
         site = self.root / 'plugins'
         meta = site / 'search_demo-1.0.dist-info'
         meta.mkdir(parents=True)
@@ -458,30 +576,29 @@ class PyDockBackendTests(unittest.TestCase):
             'defaults-only = search_demo:DefaultsOnly\n'
         )
         (site / 'search_demo.py').write_text('''\
+import torch
 from pydock.config import DockingConfig
-from pydock.optimization import GlobalOptimizer
+from pydock.optimization import GlobalOptimizer, SearchResult
 
 class DefaultsOnly(GlobalOptimizer):
-    uses_local_optimizer = False
+    requires_local_optimizer = False
     supported_search_parameters = ()
     niches = 5  # An internal parameter is not a GUI override.
 
-    def search(self, objective, context, *, local_optimizer):
-        assert context.exhaustiveness != 91
-        assert context.search_steps == DockingConfig().search_steps
-        return context.kinematics.initial(1)
+    def search(self, objective, space, config, *, local_optimizer):
+        assert local_optimizer is None
+        assert config.exhaustiveness != 91
+        assert config.search_steps == DockingConfig().search_steps
+        q = space.input_q[None]
+        return SearchResult(q, objective.energy(q))
 
 class NichesOnly(DefaultsOnly):
     supported_search_parameters = ('niches',)
+    default_niches = 5
 
-    def with_niches(self, value):
-        configured = type(self)()
-        configured.niches = value
-        return configured
-
-    def search(self, objective, context, *, local_optimizer):
-        assert self.niches == 3
-        return super().search(objective, context, local_optimizer=local_optimizer)
+    def search(self, objective, space, config, *, local_optimizer):
+        assert config.niches == 3
+        return super().search(objective, space, config, local_optimizer=local_optimizer)
 ''')
         window = SimpleNamespace(_output_directory=self.output, _protein_parser=Mock(), _docking_worker=None,
                                  _ligand_pdbqt_files=[self.ligand], _ligand_smiles_list=['C'], _results_tab=Mock(),
@@ -498,7 +615,7 @@ class NichesOnly(DefaultsOnly):
                     tab._global_optimizer_combo.setCurrentIndex(tab._global_optimizer_combo.findData(name))
                     self.wait_for_probes(tab)
                     self.assertTrue(tab._start_docking_btn.isEnabled(), tab._gradient_note.text())
-                    tab._local_optimizer_combo.setCurrentIndex(tab._local_optimizer_combo.findData(None))
+                    self.choose_local(tab, 'None')
                     for key, label, field in tab._search_fields():
                         self.assertEqual(field.isEnabled(), key in overrides, key)
                         self.assertEqual(label.isEnabled(), field.isEnabled(), key)
@@ -606,8 +723,9 @@ class NichesOnly(DefaultsOnly):
         tab._sub_swarms_input.setText('3')
         for chosen in ('BFGS', 'None'):
             with self.subTest(chosen=chosen):
-                tab._local_optimizer_combo.setCurrentText(chosen)
+                self.choose_local(tab, chosen)
                 tab._scoring_combo.setCurrentText('gradless')
+                self.wait_for_probes(tab)
                 self.assertEqual(tab._global_optimizer_combo.currentData(), 'pso')
                 self.assertEqual(tab._local_optimizer_combo.currentText(), 'None')
                 self.assertFalse(tab._local_optimizer_combo.isEnabled())
@@ -627,21 +745,34 @@ class NichesOnly(DefaultsOnly):
         for preferred in ('BFGS', 'None'):
             with self.subTest(preferred=preferred):
                 tab._global_optimizer_combo.setCurrentText('PSO')
-                tab._local_optimizer_combo.setCurrentText(preferred)
+                self.choose_local(tab, preferred)
                 tab._scoring_combo.setCurrentText('gradless')
+                self.wait_for_probes(tab)
                 tab._global_optimizer_combo.setCurrentText('Independent')
                 self.assertEqual(tab._local_optimizer_combo.currentText(), 'None')
                 tab._scoring_combo.setCurrentText('vina')
                 self.assertEqual(tab._global_optimizer_combo.currentData(), 'independent')
                 self.assertEqual(tab._local_optimizer_combo.currentText(), preferred)
 
+    def test_local_choice_during_global_fallback_does_not_claim_the_fallback(self):
+        tab = self.make_probe_tab('gradless')
+        tab._gradient_cache['gradless'] = False
+        tab._global_optimizer_combo.setCurrentText('Monte Carlo')
+        tab._scoring_combo.setCurrentText('gradless')
+        self.wait_for_probes(tab)
+        self.assertEqual(tab._global_optimizer_combo.currentData(), 'pso')
+        self.choose_local(tab, 'None')
+        tab._scoring_combo.setCurrentText('vina')
+        self.assertEqual(tab._global_optimizer_combo.currentData(), 'monte_carlo')
+
     def test_switching_during_optimizer_probe_does_not_save_temporary_none(self):
         tab = self.make_probe_tab('gradless')
         tab._gradient_cache['gradless'] = False
         tab._global_optimizer_combo.addItem('Slow', 'slow')
         tab._global_optimizer_combo.setCurrentText('PSO')
-        tab._local_optimizer_combo.setCurrentText('BFGS')
+        self.choose_local(tab, 'BFGS')
         tab._scoring_combo.setCurrentText('gradless')
+        self.wait_for_probes(tab)
         with patch('bfee_docking.tabs.docking_tab._OPTIMIZER_PROBE_SCRIPT', 'import time; time.sleep(60)'):
             tab._global_optimizer_combo.setCurrentText('Slow')
         self.assertFalse(tab._start_docking_btn.isEnabled())
@@ -743,23 +874,30 @@ class NichesOnly(DefaultsOnly):
             'import atexit\n'
             'print("plugin stdout", end="")\n'
             'atexit.register(print, "grad=1")\n'
-            'from pydock.scoring import ScoringModel\n'
-            'class Score(ScoringModel):\n'
-            '    supports_gradients = False\n'
-            '    def forward(self, batch): return batch.coords.detach().square().sum((-1, -2))\n'
-            'def factory(system): return Score()\nfactory.supports_gradients = False\n'
-            'class Rank(Score):\n    def forward(self, batch): return batch.coords.new_full((len(batch.coords),), 17.25)\n'
-            'def rank(system): return Rank()\nrank.supports_gradients = False\n'
+            'import torch\n'
+            'from pydock.scoring import Scorer\n'
+            'class Score(Scorer):\n'
+            '    @classmethod\n'
+            '    def supports_gradients(cls): return False\n'
+            '    def batch_score(self, ligand_coords, flex_coords=None):\n'
+            '        value = ligand_coords.detach().square().sum((-1, -2))\n'
+            '        return {"affinity": value, "objective": value}\n'
+            '    def energy(self): return self._ligand_coords.detach().square().sum((-1, -2))\n'
+            'def factory(system, space=None): return Score(system)\nfactory.supports_gradients = False\n'
+            'class Rank(Score):\n    def batch_score(self, ligand_coords, flex_coords=None):\n'
+            '        value = ligand_coords.new_full((len(ligand_coords),), 17.25)\n'
+            '        return {"affinity": value, "objective": value}\n'
+            'def rank(system, space=None): return Rank(system)\nrank.supports_gradients = False\n'
             'from pydock.optimization.base import GlobalOptimizer\n'
+            'from pydock.optimization import SearchResult\n'
             'class Independent(GlobalOptimizer):\n'
-            '    uses_local_optimizer = False\n'
+            '    requires_local_optimizer = False\n'
             '    supported_search_parameters = ("search_steps",)\n'
-            '    def search(self, objective, context, *, local_optimizer):\n'
+            '    def search(self, objective, space, config, *, local_optimizer):\n'
             '        assert local_optimizer is None\n'
-            '        return context.kinematics.initial()\n'
-            'class GradientSearch(Independent):\n'
-            '    requires_gradients = True\n'
-            '    allowed_local_optimizers = ()\n')
+            '        q = space.input_q[None]\n'
+            '        return SearchResult(q, objective.energy(q))\n'
+            'class GradientSearch(Independent): pass\n')
         window = SimpleNamespace(_output_directory=self.output, _protein_parser=Mock(), _docking_worker=None,
                                  _ligand_pdbqt_files=[self.ligand], _ligand_smiles_list=['C'], _results_tab=Mock())
         window._protein_parser.get_generated_pdbqt_path.return_value = self.receptor
@@ -830,31 +968,21 @@ class NichesOnly(DefaultsOnly):
             self.assertEqual(tab._global_optimizer_combo.currentData(), 'monte_carlo')
             self.assertEqual(tab._local_optimizer_combo.currentData(), 'bfgs')
 
-            # A plugin can reject gradient-free scoring even without local refinement.
-            tab._global_optimizer_combo.setCurrentText('requires-gradients (plugin)')
-            self.assertFalse(tab._start_docking_btn.isEnabled())
-            self.wait_for_probes(tab)
-            self.assertIsNone(tab._local_optimizer_combo.currentData())
-            tab._scoring_combo.setCurrentText('gradless')
-            self.assertEqual(tab._global_optimizer_combo.currentData(), 'pso')
-            index = tab._global_optimizer_combo.findData('requires-gradients')
-            self.assertFalse(tab._global_optimizer_combo.model().item(index).isEnabled())
-
             # Selecting a compatible plugin while in fallback supersedes the saved choice.
             tab._global_optimizer_combo.setCurrentText('independent (plugin)')
             self.wait_for_probes(tab)
             self.assertEqual(tab._global_optimizer_combo.currentData(), 'independent')
-            self.assertIsNone(tab._local_optimizer_combo.currentData())
+            self.assertEqual(tab._local_optimizer_combo.currentData(), 'bfgs')
             with patch('bfee_docking.tabs.docking_tab.DockingWorker.start'):
                 tab._start_docking_btn.click()
             result, = window._docking_worker.docking_instance.run_docking()
             self.assertTrue(result['success'], result)
-            self.assertIn('Global optimizer: independent | Local optimizer: (none)', result['stdout'])
+            self.assertIn('Global optimizer: independent | Local optimizer: bfgs', result['stdout'])
             tab._on_local_worker_stopped()
             tab._scoring_combo.setCurrentText('vina')
             self.assertEqual(tab._global_optimizer_combo.currentData(), 'independent')
-            self.assertIsNone(tab._local_optimizer_combo.currentData())
-            tab._local_optimizer_combo.setCurrentText('BFGS')
+            self.assertEqual(tab._local_optimizer_combo.currentData(), 'bfgs')
+            self.choose_local(tab, 'BFGS')
             tab._search_steps_input.setText('57')
             tab._scoring_combo.setCurrentText('gradless')
             self.assertEqual(tab._global_optimizer_combo.currentData(), 'independent')
@@ -866,27 +994,81 @@ class NichesOnly(DefaultsOnly):
 
     @unittest.skipUnless(importlib.util.find_spec('pydock') and importlib.util.find_spec('torch'),
                          'PyDock Torch is not installed')
-    def test_old_backend_does_not_offer_fixed_subclass_niches(self):
-        from pydock import optimization
-        from pydock.optimization.registry import global_optimizers
-        from pydock.search.pso import PSOOptimizer
-        from bfee_docking.optimizer_policy import build_global, describe_gui_global
-
-        class FixedPSO(PSOOptimizer):
-            def __init__(self):
-                super().__init__(niches=4)
-
-        class WrappedPSO(PSOOptimizer):
-            def __init__(self, **kwargs):
-                super().__init__(niches=4, **kwargs)
-
-        with (patch.object(optimization, 'describe_global_optimizer', None, create=True),
-              patch.dict(global_optimizers.factories, {'fixed-pso': FixedPSO, 'wrapped-pso': WrappedPSO})):
-            for name in ('fixed-pso', 'wrapped-pso'):
-                with self.subTest(optimizer=name):
-                    self.assertNotIn('niches', describe_gui_global(name).supported_search_parameters)
-                    self.assertEqual(build_global(name)[0].niches, 4)
-            self.assertEqual(build_global('pso', niches=3)[0].niches, 3)
+    def test_custom_local_optimizer_plugin_reaches_real_worker(self):
+        site = self.root / 'local_plugins'
+        meta = site / 'local_demo-1.0.dist-info'
+        meta.mkdir(parents=True)
+        (meta / 'METADATA').write_text('Metadata-Version: 2.1\nName: local-demo\nVersion: 1.0\n')
+        (meta / 'entry_points.txt').write_text(
+            '[pydock.scorers]\ngradless-local-demo = local_demo:scorer_factory\n'
+            '[pydock.local_optimizers]\nfree-local = local_demo:NoOpLocal\n'
+            'broken-local = missing_local_demo:NoOpLocal\n')
+        (site / 'local_demo.py').write_text(
+            'import torch\n'
+            'from pydock.scoring import Scorer\n'
+            'class Score(Scorer):\n'
+            '    @classmethod\n'
+            '    def supports_gradients(cls): return False\n'
+            '    def batch_score(self, ligand_coords, flex_coords=None):\n'
+            '        value = ligand_coords.detach().square().sum((-1, -2))\n'
+            '        return {"affinity": value, "objective": value}\n'
+            '    def energy(self): return self._ligand_coords.detach().square().sum((-1, -2))\n'
+            'def scorer_factory(system, space=None): return Score(system)\n'
+            'scorer_factory.supports_gradients = False\n'
+            'from pydock.optimization.base import LocalOptimizer\n'
+            'from pydock.optimization import OptimizationResult\n'
+            'class NoOpLocal(LocalOptimizer):\n'
+            '    requires_gradients = False\n'
+            '    def prepare(self, objective, space, *, max_iters, batch_size=None):\n'
+            '        def run(initial_q):\n'
+            '            converged = torch.ones(len(initial_q), dtype=torch.bool, device=initial_q.device)\n'
+            '            return OptimizationResult(initial_q.detach().clone(), objective.energy(initial_q),\n'
+            '                                      converged=converged)\n'
+            '        return run\n')
+        window = SimpleNamespace(_output_directory=self.output, _protein_parser=Mock(), _docking_worker=None,
+                                 _ligand_pdbqt_files=[self.ligand], _ligand_smiles_list=['C'], _results_tab=Mock(),
+                                 _show_warning=Mock(), _show_error=Mock(), _show_info=Mock())
+        window._protein_parser.get_generated_pdbqt_path.return_value = self.receptor
+        window._protein_parser.get_generated_docking_range.return_value = [[3, 0, 0], [6, 6, 6]]
+        docking_module._backend_plugins.cache_clear()
+        self.addCleanup(docking_module._backend_plugins.cache_clear)
+        with patch.object(sys, 'path', [str(site), *sys.path]), patch.dict(os.environ, {'PYTHONPATH': str(site)}):
+            tab = DockingTab(window)
+            self.addCleanup(self.destroy_probe_tab, tab)
+            tab._scoring_combo.setCurrentText('gradless-local-demo')
+            self.wait_for_probes(tab)
+            self.assertTrue(tab._start_docking_btn.isEnabled(), tab._gradient_note.text())
+            self.assertEqual(tab._global_optimizer_combo.currentData(), 'pso')
+            self.assertIsNone(tab._local_optimizer_combo.currentData())
+            self.assertEqual(tab._local_optimizer_combo.findData('bfgs'), -1)
+            self.assertEqual(tab._local_optimizer_combo.findData('broken-local'), -1)
+            self.assertGreaterEqual(tab._local_optimizer_combo.findData('free-local'), 0)
+            self.choose_local(tab, 'free-local (plugin)')
+            tab._exhaustiveness_input.setText('2')
+            tab._search_steps_input.setText('2')
+            tab._sub_swarms_input.setText('1')
+            with patch('bfee_docking.tabs.docking_tab.DockingWorker.start'):
+                tab.start_docking()
+            job = window._docking_worker.docking_instance
+            result, = job.run_docking()
+            self.assertTrue(result['success'], result)
+            self.assertIn('Scoring: gradless-local-demo | Global optimizer: pso | Local optimizer: free-local',
+                          result['stdout'])
+            tab._on_local_worker_stopped()
+            old = set(self.output.glob('result/pydock_job-*'))
+            tab._generate_server_inputs_btn.click()
+            window._show_error.assert_not_called()
+            package, = set(self.output.glob('result/pydock_job-*')) - old
+            cfg = json.loads((package / 'docking_config.json').read_text(encoding='utf-8'))
+            self.assertEqual(cfg['scoring'], 'gradless-local-demo')
+            self.assertEqual(cfg['local_optimizer'], 'free-local')
+            run = subprocess.run([sys.executable, '-m', 'bfee_job._pydock_server_run'], cwd=package,
+                                 capture_output=True, timeout=45)
+            log = (package / 'results/ligand_0001_log.txt').read_text(encoding='utf-8')
+            self.assertEqual(run.returncode, 0, log)
+            self.assertIn('Scoring: gradless-local-demo | Global optimizer: pso | Local optimizer: free-local', log)
+            row, = job.load_pydock_results(package)
+            self.assertTrue(row['success'], row)
 
     @unittest.skipUnless(importlib.util.find_spec('pydock') and importlib.util.find_spec('torch'),
                          'PyDock Torch is not installed')

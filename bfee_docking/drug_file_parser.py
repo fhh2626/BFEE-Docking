@@ -157,6 +157,10 @@ class DrugFileParser:
             # Generate output filename
             output_name = f"{base_name}_mol{mol_idx}_prot{prot_idx}"
             output_pdbqt = output_dir / f"{output_name}.pdbqt"
+            # Keep the bond orders, stereo and embedded coordinates that PDBQT cannot represent.
+            # Chemistry-aware backend scorers can use this sidecar without changing the explicit
+            # PDBQT torsion tree used for docking.
+            rdkit.Chem.MolToMolFile(mol, str(output_dir / f"{output_name}.sdf"))
             
             # Write PDB to a temporary file, then convert to PDBQT
             with tempfile.NamedTemporaryFile(mode='w', suffix='.pdb', delete=False) as tmp_pdb:

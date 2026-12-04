@@ -148,6 +148,7 @@ class Docking:
         *, global_optimizer: str = "monte_carlo", local_optimizer: str | None = "bfgs",
         search_steps: int | None = DEFAULT_SEARCH_STEPS, device: str = 'cpu', niches: int | None = None,
         server_job: bool = False, rescoring: str | None = None,
+        ligand_chemistry: collections.abc.Sequence[str | pathlib.Path | None] | None = None,
     ):
         """
         Initialize the Docking class.
@@ -182,6 +183,9 @@ class Docking:
             device: 'cpu' or 'cuda' for PyDock. 'cuda' uses the compatible GPU with the most total memory.
             niches: Requested sub-swarms for a compatible PyDock optimizer. None uses its default.
             rescoring: Optional PyDock scorer for final pose scoring and ranking.
+            ligand_chemistry: Optional per-ligand 3D SDF/MOL/MOL2/PDB sidecars preserving bond orders and stereo.
+                None entries mean no sidecar. If omitted, existing sidecars next to the PDBQT files
+                are detected using the ligand processor's .sdf naming convention.
         
         Raises:
             FileNotFoundError: If protein PDBQT file doesn't exist.
@@ -190,6 +194,11 @@ class Docking:
         self._protein_pdbqt = pathlib.Path(protein_pdbqt)
         self._ligand_pdbqts = [pathlib.Path(ligand) for ligand in ligand_pdbqts]
         self._ligand_smiles = list(ligand_smiles)
+        if ligand_chemistry is None:
+            self._ligand_chemistry = [path.with_suffix('.sdf') if path.with_suffix('.sdf').is_file() else None
+                                      for path in self._ligand_pdbqts]
+        else:
+            self._ligand_chemistry = [None if path is None else pathlib.Path(path) for path in ligand_chemistry]
         
         # Validate and store docking range
         if len(docking_range) != 2:
@@ -242,7 +251,7 @@ class Docking:
             _check_pydock_choice('global_optimizers', global_optimizer)
             if local_optimizer is None:
                 caps = GUI_GLOBAL_CAPABILITIES.get(global_optimizer)
-                if caps is not None and caps.uses_local_optimizer:
+                if caps is not None and caps.requires_local_optimizer:
                     raise ValueError(f'Global optimizer {global_optimizer!r} requires a local optimizer.')
             else:
                 _check_pydock_choice('local_optimizers', local_optimizer)
@@ -288,10 +297,19 @@ class Docking:
         
         if len(self._ligand_smiles) != len(self._ligand_pdbqts):
             raise ValueError(f"Length of ligand_smiles ({len(self._ligand_smiles)}) must match ligand_pdbqts ({len(self._ligand_pdbqts)})")
+        if len(self._ligand_chemistry) != len(self._ligand_pdbqts):
+            raise ValueError(f"Length of ligand_chemistry ({len(self._ligand_chemistry)}) must match ligand_pdbqts ({len(self._ligand_pdbqts)})")
         
         for ligand in self._ligand_pdbqts:
             if not ligand.exists():
                 raise FileNotFoundError(f"Ligand PDBQT file not found: {ligand}")
+        for chemistry in self._ligand_chemistry:
+            if chemistry is None:
+                continue
+            if chemistry.suffix.lower() not in ('.sdf', '.mol', '.mol2', '.pdb'):
+                raise ValueError(f"Ligand chemistry file must be SDF, MOL, MOL2 or PDB: {chemistry}")
+            if not chemistry.exists():
+                raise FileNotFoundError(f"Ligand chemistry file not found: {chemistry}")
         
         # Initialize docking results storage
         self._docking_results = []
@@ -467,7 +485,7 @@ class Docking:
             if self._engine == DEFAULT_ENGINE:
                 result = self._dock_with_pydock(
                     ligand_pdbqt, center, size, run_dir / f"ligand-{idx + 1:04d}",
-                    self._energy_range, receptor,
+                    self._energy_range, receptor, self._ligand_chemistry[idx],
                 )
             else:
                 result = self._dock_single_ligand(
@@ -633,7 +651,7 @@ class Docking:
             raise ValueError('Select BFEE-Docking-Backend to import a PyDock job.')
         return pydock_server.load(self, directory)
 
-    def _dock_with_pydock(self, ligand, center, size, output_dir, energy_range, receptor):
+    def _dock_with_pydock(self, ligand, center, size, output_dir, energy_range, receptor, chemistry=None):
         name = ligand.stem
         log_name = f"{name}_log.txt"
         flexible = bool(self._flexible_residues)
@@ -650,7 +668,8 @@ class Docking:
                 poses = work / f"{name}_out.pdbqt"
                 sides = work / f"{name}_out_flex_res.pdbqt"
                 cmd = [self._docking_executable, '-m', 'bfee_docking._pydock_worker',
-                       *worker_args(self._pydock_settings(center, size, energy_range), receptor, ligand, poses, sides)]
+                       *worker_args(self._pydock_settings(center, size, energy_range), receptor, ligand, poses, sides,
+                                    chemistry)]
                 try:
                     process = subprocess.run(
                         cmd, capture_output=True, encoding="utf-8", errors="replace", check=False,

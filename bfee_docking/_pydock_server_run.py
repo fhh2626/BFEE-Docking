@@ -32,17 +32,28 @@ def read_index(root):
     with (root / 'index.csv').open(encoding='utf-8', newline='') as stream:
         rows = list(csv.DictReader(stream))
     seen = set()
+    chemistry_seen = set()
     for row in rows:
         name = row['Filename']
         if not re.fullmatch(r'ligand_[0-9]{4,}\.pdbqt', name) or name in seen:
             raise ValueError('Invalid or duplicate ligand identifier in index.csv.')
         seen.add(name)
+        chemistry = row.get('Chemistry') or ''
+        if chemistry:
+            if (not re.fullmatch(r'ligand_[0-9]{4,}\.(sdf|mol|mol2|pdb)', chemistry)
+                    or chemistry in chemistry_seen):
+                raise ValueError('Invalid or duplicate ligand chemistry identifier in index.csv.')
+            if not row.get('ChemistrySHA256'):
+                raise ValueError('Missing ligand chemistry checksum in index.csv.')
+            chemistry_seen.add(chemistry)
     return rows
 
 
-def worker_args(cfg, receptor, ligand, poses, sides):
+def worker_args(cfg, receptor, ligand, poses, sides, chemistry=None):
     args = ['--receptor', str(receptor), '--ligand', str(ligand), '--out', str(poses),
             f"--scoring={cfg['scoring']}", f"--global_optimizer={cfg['global_optimizer']}"]
+    if chemistry is not None:
+        args.append(f'--ligand_chemistry={chemistry}')
     for key in ('device', 'num_modes', 'energy_range'):
         args.extend((f'--{key}', str(cfg[key])))
     for key in ('exhaustiveness', 'search_steps', 'niches'):
@@ -82,6 +93,10 @@ def run(root):
         name = row['Filename']
         stem = Path(name).stem
         ligand = root / 'ligands' / name
+        chemistry_name = row.get('Chemistry') or ''
+        if chemistry_name and Path(chemistry_name).name != chemistry_name:
+            raise ValueError(f'Invalid packaged ligand chemistry file {chemistry_name!r}.')
+        chemistry = root / 'ligands' / chemistry_name if chemistry_name else None
         poses = results / f'{stem}_out.pdbqt'
         sides = results / f'{stem}_out_flex_res.pdbqt' if cfg['flexible_residues'] else None
         log = results / f'{stem}_log.txt'
@@ -89,9 +104,14 @@ def run(root):
         try:
             if digest(ligand) != row['SHA256']:
                 raise ValueError(f'The packaged ligand {name} has changed.')
+            if chemistry is not None:
+                if not chemistry.is_file():
+                    raise ValueError(f'Missing packaged ligand chemistry file {chemistry_name!r}.')
+                if digest(chemistry) != row['ChemistrySHA256']:
+                    raise ValueError(f'The packaged ligand chemistry {chemistry_name} has changed.')
             with log.open('wb') as stream:
                 subprocess.run([sys.executable, '-m', 'bfee_job._pydock_worker',
-                                *worker_args(cfg, receptor, ligand, poses, sides)], cwd=root,
+                                *worker_args(cfg, receptor, ligand, poses, sides, chemistry)], cwd=root,
                                env={**os.environ, 'PYTHONIOENCODING': 'utf-8'}, stdout=stream,
                                stderr=subprocess.STDOUT, check=True)
             done = results / f'{stem}.done'

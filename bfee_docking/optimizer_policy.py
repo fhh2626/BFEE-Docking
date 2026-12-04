@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Optimizer capability rules shared by the GUI and the portable worker."""
 
-from dataclasses import dataclass, fields, is_dataclass, replace
-from inspect import signature
+from dataclasses import dataclass
 
 
 # Keep plugin/backend stdout out of the JSON response.
@@ -44,23 +43,13 @@ from collections import Counter
 
 @dataclass(frozen=True)
 class GlobalCapabilities:
-    uses_local_optimizer: bool
-    requires_gradients: bool = False
-    allowed_local_optimizers: tuple[str, ...] | None = None
-    default_local_optimizer: str = 'bfgs'
+    requires_local_optimizer: bool
     default_niches: int | None = None
     supported_search_parameters: tuple[str, ...] | None = None
 
     def __post_init__(self):
-        if type(self.uses_local_optimizer) is not bool or type(self.requires_gradients) is not bool:
-            raise ValueError('Optimizer capability flags must be bools.')
-        names = self.allowed_local_optimizers
-        if names is not None:
-            if not isinstance(names, (list, tuple)) or not all(isinstance(name, str) and name for name in names):
-                raise ValueError('allowed_local_optimizers must be a list or tuple of optimizer names.')
-            object.__setattr__(self, 'allowed_local_optimizers', tuple(names))
-        if not isinstance(self.default_local_optimizer, str) or not self.default_local_optimizer:
-            raise ValueError('default_local_optimizer must be an optimizer name.')
+        if type(self.requires_local_optimizer) is not bool:
+            raise ValueError('requires_local_optimizer must be a bool.')
         niches = self.default_niches
         if niches is not None and (type(niches) is not int or niches < 1):
             raise ValueError('Optimizer niches must be a positive integer.')
@@ -73,26 +62,30 @@ class GlobalCapabilities:
                 raise ValueError('Invalid optimizer search parameter declaration.')
             object.__setattr__(self, 'supported_search_parameters', tuple(parameters))
 
-    def local_choices(self, has_gradients, installed):
-        if self.requires_gradients and not has_gradients:
-            return ()
-        names = self.allowed_local_optimizers
-        local = tuple(name for name in installed if names is None or name in names) if has_gradients else ()
-        return local if self.uses_local_optimizer else (None, *local)
+    def local_choices(self, scorer_has_gradients, installed):
+        usable = tuple(name for name in installed
+                       if installed.get(name) != LOCAL_OPTIMIZER_UNAVAILABLE
+                       and (scorer_has_gradients or installed.get(name) is False))
+        if self.requires_local_optimizer:
+            return usable
+        return (None, *usable)
 
     def choose_local(self, current, choices):
         if current in choices:
             return current
-        if self.default_local_optimizer in choices:
-            return self.default_local_optimizer
+        if 'bfgs' in choices:
+            return 'bfgs'
         return choices[0]
 
+
+# A lazy capability probe can prove that a discovered optimizer is gradient-free, but a
+# broken plugin must not make every other optimizer unavailable. GUI-only tri-state marker.
+LOCAL_OPTIMIZER_UNAVAILABLE = 'unavailable'
 
 # Fallback when PyDock is not installed. BFGS remains a GUI-only policy for Monte Carlo.
 _BASE_SEARCH_PARAMETERS = ('exhaustiveness', 'search_steps')
 GUI_GLOBAL_CAPABILITIES = {
-    'monte_carlo': GlobalCapabilities(True, allowed_local_optimizers=('bfgs',),
-                                      supported_search_parameters=_BASE_SEARCH_PARAMETERS),
+    'monte_carlo': GlobalCapabilities(True, supported_search_parameters=_BASE_SEARCH_PARAMETERS),
     'pso': GlobalCapabilities(False, default_niches=16,
                               supported_search_parameters=(*_BASE_SEARCH_PARAMETERS, 'niches')),
 }
@@ -100,58 +93,21 @@ DEFAULT_GLOBAL = 'pso'
 FALLBACK_GLOBAL = 'pso'
 
 
-def _legacy_default_niches(optimizer):
-    if not is_dataclass(optimizer):
-        return None
-    init_fields = {field.name: None for field in fields(optimizer) if field.init}
-    if 'niches' not in init_fields:
-        return None
-    try:
-        # A **kwargs wrapper can accept the binding but still fix niches internally.
-        constructor = signature(type(optimizer))
-        if 'niches' not in constructor.parameters:
-            return None
-        constructor.bind(**init_fields)
-    except (TypeError, ValueError):
-        return None
-    return optimizer.niches
+def local_requires_gradients(name):
+    """Read the selected local optimizer's class declaration without optimizing."""
+    from pydock.optimization.registry import local_optimizers
 
-
-def build_global(name, *, niches=None):
-    # Only a disposable capability probe or the worker should import PyDock.
-    from pydock import optimization
-    from pydock.optimization.registry import global_optimizers
-
-    optimizer = global_optimizers.build(name)
-    describe = getattr(optimization, 'describe_global_optimizer', None)
-    if describe is not None:
-        search = describe(optimizer)
-        default_niches = search.default_niches
-        parameters = search.supported_search_parameters
-        if niches is not None:
-            optimizer = optimization.configure_global_optimizer(optimizer, niches=niches)
-    else:
-        # Preserve pre-capability backend behavior for existing jobs.
-        default_niches = _legacy_default_niches(optimizer)
-        parameters = _BASE_SEARCH_PARAMETERS
-        if default_niches is not None:
-            parameters = (*parameters, 'niches')
-        if niches is not None:
-            if default_niches is None:
-                raise ValueError(f'Global optimizer {name!r} does not support Sub-swarms.')
-            optimizer = replace(optimizer, niches=niches)
-    return optimizer, GlobalCapabilities(
-        optimizer.uses_local_optimizer,
-        getattr(optimizer, 'requires_gradients', False),
-        getattr(optimizer, 'allowed_local_optimizers', None),
-        getattr(optimizer, 'default_local_optimizer', 'bfgs'),
-        default_niches,
-        parameters,
-    )
+    return bool(type(local_optimizers.build(name)).requires_gradients)
 
 
 def describe_gui_global(name):
-    _, capabilities = build_global(name)
-    if name == 'monte_carlo':
-        capabilities = replace(capabilities, allowed_local_optimizers=('bfgs',))
-    return capabilities
+    """Inspect one global optimizer in a disposable backend probe without running a search."""
+    from pydock.optimization.registry import describe_global_optimizer
+
+    search = describe_global_optimizer(name)
+    if type(search.supported_search_parameters) is not tuple:
+        # Undeclared parameters mean that the GUI cannot prove an override is effective.
+        parameters = ()
+    else:
+        parameters = search.supported_search_parameters
+    return GlobalCapabilities(search.requires_local_optimizer, search.default_niches, parameters)
