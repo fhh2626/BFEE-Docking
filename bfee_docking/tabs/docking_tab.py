@@ -20,11 +20,13 @@ from ..optimizer_policy import (
 _SERVER_ONLY = frozenset(('DSDP', 'gnina'))
 _SERVER_CAPABLE = _SERVER_ONLY | {docking.DEFAULT_ENGINE}
 
-# Defaults are keyed by (engine, global optimizer). Each key change resets the search inputs.
-_DEFAULT_SEARCH_PROFILE = (32, docking.DEFAULT_SEARCH_STEPS, 16)
-_SEARCH_PROFILES = {
-    ('DSDP', None): (384, docking.DEFAULT_SEARCH_STEPS, 16),
-    (docking.DEFAULT_ENGINE, 'pso'): (640, 3000, 16),
+# Optional overrides keyed by (engine, global optimizer). Omitted values use the
+# common defaults below or the optimizer's declared default for niches.
+_DEFAULT_SEARCH_PROFILE = {'exhaustiveness': 32, 'search_steps': docking.DEFAULT_SEARCH_STEPS}
+_SEARCH_PROFILE_OVERRIDES = {
+    ('DSDP', None): {'exhaustiveness': 384},
+    (docking.DEFAULT_ENGINE, 'pso'): {'exhaustiveness': 640, 'search_steps': 3000, 'niches': 16},
+    (docking.DEFAULT_ENGINE, 'shade_cmaes'): {'exhaustiveness': 640, 'search_steps': 3000, 'niches': 16},
 }
 
 
@@ -407,11 +409,11 @@ class DockingTab(QWidget):
             field.setEnabled(enabled)
         if self._scorer_ready and key != self._search_profile:
             self._search_profile = key
-            exhaustiveness, steps, niches = _SEARCH_PROFILES.get(key, _DEFAULT_SEARCH_PROFILE)
-            if 'niches' in parameters and key not in _SEARCH_PROFILES:
-                niches = caps.default_niches
-            for (name, _, field), value in zip(fields, (exhaustiveness, steps, niches)):
-                field.setText(str(value) if name in parameters else '')
+            defaults = {**_DEFAULT_SEARCH_PROFILE, **_SEARCH_PROFILE_OVERRIDES.get(key, {})}
+            if 'niches' in parameters:
+                defaults.setdefault('niches', caps.default_niches)
+            for name, _, field in fields:
+                field.setText(str(defaults[name]) if name in parameters else '')
 
     def _on_app_quit(self):
         _stop_gradient_probes(self._gradient_probes)

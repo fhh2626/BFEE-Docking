@@ -322,9 +322,16 @@ class PyDockBackendTests(unittest.TestCase):
                 self.wait_for_probes(tab)
                 index = tab._global_optimizer_combo.findData('shade_cmaes')
                 self.assertGreaterEqual(index, 0)
-                tab._global_optimizer_combo.setCurrentIndex(index)
-                self.wait_for_probes(tab)
-                self.assertTrue(tab._start_docking_btn.isEnabled(), tab._gradient_note.text())
+                fields = (tab._exhaustiveness_input, tab._search_steps_input, tab._sub_swarms_input)
+                for field in fields:
+                    field.setText('5')
+                for optimizer_index in (index, tab._global_optimizer_combo.findData('pso'), index):
+                    tab._global_optimizer_combo.setCurrentIndex(optimizer_index)
+                    self.wait_for_probes(tab)
+                    self.assertTrue(tab._start_docking_btn.isEnabled(), tab._gradient_note.text())
+                    self.assertEqual(tuple(field.text() for field in fields), ('640', '3000', '16'))
+                    for field in fields:
+                        field.setText('5')
                 self.choose_local(tab, 'None')
                 tab._exhaustiveness_input.setText('1')
                 tab._search_steps_input.setText('1')
