@@ -4,10 +4,11 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
     QRadioButton, QGroupBox, QDoubleSpinBox, QComboBox, QCheckBox
 )
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSignalBlocker, Qt
 
 from .. import pdb_parser
 from ..gui_utils import get_app_icon
+from ..pymol_viewer import watch_pymol
 
 class ProteinTab(QWidget):
     def __init__(self, main_window):
@@ -177,8 +178,8 @@ class ProteinTab(QWidget):
         first_row_layout.addWidget(self._radio_from_ligand)
         first_row_layout.addWidget(self._radio_specify_manually)
         
-        # Margin
-        first_row_layout.addWidget(QLabel("Margin:"))
+        # Box expansion
+        first_row_layout.addWidget(QLabel("Box expansion (Å)"))
         self._margin_spinbox = QDoubleSpinBox()
         self._margin_spinbox.setRange(0.0, 100.0)
         self._margin_spinbox.setValue(6.0)
@@ -220,19 +221,19 @@ class ProteinTab(QWidget):
         self._center_x_input = QLineEdit()
         self._center_x_input.setText("0")
         # Connect to update docking region when center changes
-        self._center_x_input.editingFinished.connect(self._on_manual_range_changed)
+        self._center_x_input.textEdited.connect(self._on_manual_range_changed)
         centers_row_layout.addWidget(self._center_x_input)
         
         centers_row_layout.addWidget(QLabel("Y:"))
         self._center_y_input = QLineEdit()
         self._center_y_input.setText("0")
-        self._center_y_input.editingFinished.connect(self._on_manual_range_changed)
+        self._center_y_input.textEdited.connect(self._on_manual_range_changed)
         centers_row_layout.addWidget(self._center_y_input)
         
         centers_row_layout.addWidget(QLabel("Z:"))
         self._center_z_input = QLineEdit()
         self._center_z_input.setText("0")
-        self._center_z_input.editingFinished.connect(self._on_manual_range_changed)
+        self._center_z_input.textEdited.connect(self._on_manual_range_changed)
         centers_row_layout.addWidget(self._center_z_input)
         docking_layout.addLayout(centers_row_layout)
         
@@ -244,19 +245,19 @@ class ProteinTab(QWidget):
         self._length_x_input = QLineEdit()
         self._length_x_input.setText("20")
         # Connect to update docking region when length changes
-        self._length_x_input.editingFinished.connect(self._on_manual_range_changed)
+        self._length_x_input.textEdited.connect(self._on_manual_range_changed)
         lengths_row_layout.addWidget(self._length_x_input)
         
         lengths_row_layout.addWidget(QLabel("Y:"))
         self._length_y_input = QLineEdit()
         self._length_y_input.setText("20")
-        self._length_y_input.editingFinished.connect(self._on_manual_range_changed)
+        self._length_y_input.textEdited.connect(self._on_manual_range_changed)
         lengths_row_layout.addWidget(self._length_y_input)
         
         lengths_row_layout.addWidget(QLabel("Z:"))
         self._length_z_input = QLineEdit()
         self._length_z_input.setText("20")
-        self._length_z_input.editingFinished.connect(self._on_manual_range_changed)
+        self._length_z_input.textEdited.connect(self._on_manual_range_changed)
         lengths_row_layout.addWidget(self._length_z_input)
         docking_layout.addLayout(lengths_row_layout)
         
@@ -299,7 +300,26 @@ class ProteinTab(QWidget):
         # Initialize the enabled/disabled state
         self._toggle_protein_input()
         self._toggle_docking_region()
+        self._radio_pdb_id.toggled.connect(self._invalidate_protein)
+        self._pdb_id_input.textChanged.connect(self._invalidate_protein)
+        self._protein_file_input.textChanged.connect(self._on_protein_path_changed)
 
+    def _on_protein_path_changed(self, path):
+        self.main_window._protein_file = path.strip() or None
+        self._invalidate_protein()
+
+    def _invalidate_protein(self):
+        self.main_window._protein_parser = None
+        self.main_window._detected_pockets = []
+        self._pocket_combo.clear()
+        self._ligand_combo.clear()
+        self._flex_result_input.clear()
+        for button in (self._radio_blind_docking, self._radio_from_pocketeer,
+                       self._radio_from_ligand, self._radio_specify_manually):
+            if button.isChecked():
+                button.setAutoExclusive(False)
+                button.setChecked(False)
+                button.setAutoExclusive(True)
 
     def _toggle_protein_input(self):
         """Toggle enabled/disabled state based on radio button selection."""
@@ -386,6 +406,7 @@ class ProteinTab(QWidget):
             receptor_dir.mkdir(parents=True, exist_ok=True)
             output_pdb = receptor_dir / "receptor.pdb"
             
+            self._invalidate_protein()
             # Create PDBParser based on radiobutton selection
             if self._radio_pdb_id.isChecked():
                 pdb_id = self._pdb_id_input.text().strip()
@@ -493,14 +514,7 @@ class ProteinTab(QWidget):
                     "Click OK to continue."
                 )
 
-            # Check if protein has chain identifiers, if not, add them automatically
-            if not self.main_window._protein_parser.has_chain_identifiers():
-                self.main_window._show_warning("Warning", 
-                    "The PDB file does not have Chain IDs.\n\n"
-                    "Chain identifiers will be added automatically to ensure "
-                    "compatibility with flexible residue detection and other features.")
-                self.main_window._protein_parser.add_chain_identifiers()
-                print("✓ Chain identifiers added automatically (PDB was missing chain IDs)")
+            self.main_window._docking_tab.mark_flexible_residues_for_review()
             
             # Update ligand combo with available HETATM labels
             # Block signals to prevent triggering _on_ligand_selection_changed during update
@@ -530,7 +544,8 @@ class ProteinTab(QWidget):
             return
         
         try:
-            self.main_window._protein_parser.open_output_pdb_only()
+            process = self.main_window._protein_parser.open_output_pdb_only()
+            watch_pymol(process, self, self.main_window._show_error)
         except Exception as e:
             self.main_window._show_error("Error", f"Error opening PyMOL:\n{str(e)}")
 
@@ -631,6 +646,7 @@ class ProteinTab(QWidget):
             self._toggle_docking_region()
             return
         
+        self.main_window._protein_parser.clear_docking_range()
         try:
             if self._radio_blind_docking.isChecked():
                 # Blind Docking
@@ -707,6 +723,9 @@ class ProteinTab(QWidget):
             self._toggle_docking_region()
             return
         
+        self.main_window._protein_parser.clear_docking_range()
+        self.main_window._detected_pockets = []
+        self._pocket_combo.clear()
         try:
             # Detect pockets using pocketeer
             print("Detecting pockets with pocketeer...")
@@ -763,9 +782,10 @@ class ProteinTab(QWidget):
         if pocket_index < 0 or pocket_index >= len(self.main_window._detected_pockets):
             return
         
+        self.main_window._protein_parser.clear_docking_range()
         try:
             import numpy as np
-            
+
             pocket = self.main_window._detected_pockets[pocket_index]
             center, side_length = pocket
             
@@ -810,6 +830,7 @@ class ProteinTab(QWidget):
         if ligand_label == "No ligands available" or not ligand_label:
             return
         
+        self.main_window._protein_parser.clear_docking_range()
         try:
             # Get current margin value
             margin = self._margin_spinbox.value()
@@ -850,6 +871,35 @@ class ProteinTab(QWidget):
         except Exception as e:
             print(f"Warning: Could not update docking range with margin {margin}: {e}")
 
+    def apply_manual_docking_box(self, center, size):
+        """Apply a box from Results without triggering the radio button's dialog."""
+        parser = self.main_window._protein_parser
+        if parser is None:
+            raise RuntimeError("Please process the protein first.")
+
+        previous_box = parser.get_generated_docking_range()
+        box_changed = previous_box is None or any(
+            tuple(previous) != tuple(current)
+            for previous, current in zip(previous_box, (center, size))
+        )
+        parser.set_custom_docking_range(center=center, side_length=size)
+        fields = (
+            self._center_x_input, self._center_y_input, self._center_z_input,
+            self._length_x_input, self._length_y_input, self._length_z_input,
+        )
+        for field, value in zip(fields, (*center, *size)):
+            field.setText(f"{value:.4f}".rstrip("0").rstrip("."))
+        with QSignalBlocker(self._radio_specify_manually):
+            self._radio_specify_manually.setChecked(True)
+        self._toggle_docking_region()
+
+        if box_changed:
+            self._flex_result_input.clear()
+            self._flex_result_input.setPlaceholderText(
+                "Docking box changed. Detect flexible residues again if needed."
+            )
+            self.main_window._docking_tab.mark_flexible_residues_for_review()
+
     def _on_manual_range_changed(self):
         """Handle manual center/length value changes."""
         # Only update if "Specify Manually" mode is active
@@ -860,6 +910,8 @@ class ProteinTab(QWidget):
         if not self.main_window._protein_parser:
             return
         
+        # Invalid or unfinished edits must not leave a usable previous box.
+        self.main_window._protein_parser.clear_docking_range()
         try:
             # Parse center and length values
             center_x = float(self._center_x_input.text())
@@ -909,6 +961,7 @@ class ProteinTab(QWidget):
             result_str = ",".join(residues)
             
             # Display in result input field
+            self._flex_result_input.setPlaceholderText("Detected residues will appear here...")
             self._flex_result_input.setText(result_str)
             
             print(f"✓ Detected {len(residues)} flexible residues within selected docking region")
@@ -960,6 +1013,7 @@ class ProteinTab(QWidget):
             return
         
         try:
-            self.main_window._protein_parser.open_output_pdb_with_box(line_width=5.0)
+            process = self.main_window._protein_parser.open_output_pdb_with_box(line_width=5.0)
+            watch_pymol(process, self, self.main_window._show_error)
         except Exception as e:
             self.main_window._show_error("Error", f"Error opening PyMOL with docking box:\n{str(e)}")

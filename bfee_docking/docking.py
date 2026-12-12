@@ -4,11 +4,21 @@
 # Standard library imports
 import collections.abc
 import csv
+from functools import cache
+from importlib.metadata import entry_points
+import importlib.util
+import json
+import math
+import os
 import pathlib
+import re
+import shlex
+import shutil
 import subprocess
+import sys
+import tempfile
 
 # Third-party imports
-import MDAnalysis
 import rdkit.Chem
 import rdkit.Chem.AllChem
 import rdkit.Chem.rdmolfiles
@@ -16,13 +26,95 @@ import rdkit.DataStructs
 import rdkit.Chem.rdFingerprintGenerator
 import rdkit.ML.Cluster.Butina
 
-from . import third_party_tools
+from . import flexible_pose, pydock_server, third_party_tools
+from ._pydock_server_run import digest, worker_args
+from .optimizer_policy import BACKEND_REGISTRY_PROBE, GUI_GLOBAL_CAPABILITIES
+from .pymol_viewer import launch_pymol as _launch_pymol
+
+DEFAULT_ENGINE = "pydock"
+DEFAULT_SEARCH_STEPS = 24
+PYDOCK_VINA_SCORERS = ('vina', 'vinardo', 'default')
+# Fallback while backend discovery is pending or the optional backend is absent.
+_backend_catalog = None
+_BACKEND_FALLBACKS = {'global_optimizers': tuple(GUI_GLOBAL_CAPABILITIES), 'local_optimizers': ('bfgs',),
+                      'scorers': PYDOCK_VINA_SCORERS}
+DOCKING_ENGINES = (DEFAULT_ENGINE, "smina", "vina-new", "qvina2", "qvinaw", "vina-classic", "DSDP", "gnina")
+SCORING_ENGINES = frozenset((DEFAULT_ENGINE, "smina", "vina-new", "gnina"))
+FLEXIBLE_ENGINES = frozenset((DEFAULT_ENGINE, "smina", "gnina"))
+
+
+@cache
+def _backend_plugins(group):
+    return collections.Counter(entry.name for entry in entry_points(group=f'pydock.{group}'))
+
+
+def backend_options(group, builtins):
+    """List built-ins and unambiguous plugins without loading Torch into Qt."""
+    return (*builtins, *(name for name, count in sorted(_backend_plugins(group).items())
+                         if count == 1 and name not in builtins))
+
+
+def ambiguous_backend_plugins(group, builtins):
+    return tuple(name for name, count in sorted(_backend_plugins(group).items())
+                 if count > 1 and name not in builtins)
+
+
+def _check_backend_choice(group, builtins, choice):
+    if choice in ambiguous_backend_plugins(group, builtins):
+        raise ValueError(f"Ambiguous PyDock {group} entry point {choice!r}: multiple installed providers.")
+    if choice not in backend_options(group, builtins):
+        raise ValueError(f"Unsupported PyDock {group} choice {choice!r}")
+
+
+def set_backend_catalog(catalog):
+    if not isinstance(catalog, dict) or catalog.keys() != _BACKEND_FALLBACKS.keys():
+        return False
+    for names in catalog.values():
+        if (not isinstance(names, list) or not names
+                or not all(isinstance(name, str) and name for name in names)):
+            return False
+    global _backend_catalog
+    _backend_catalog = {group: tuple(dict.fromkeys(names)) for group, names in catalog.items()}
+    return True
+
+
+def pydock_registered_names(group):
+    return (_backend_catalog if _backend_catalog is not None else _BACKEND_FALLBACKS)[group]
+
+
+def has_backend_catalog():
+    return _backend_catalog is not None
+
+
+def _check_pydock_choice(group, choice):
+    registered = pydock_registered_names(group)
+    # Direct Python callers can use a new built-in before any Qt tab has loaded its catalog.
+    if (not has_backend_catalog() and choice not in backend_options(group, registered)
+            and importlib.util.find_spec('pydock') is not None):
+        try:
+            result = subprocess.run([sys.executable, '-c', BACKEND_REGISTRY_PROBE],
+                                    capture_output=True, timeout=30, check=True,
+                                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            set_backend_catalog(json.loads(result.stdout))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass  # Keep the established unsupported/ambiguous selection diagnostic.
+        registered = pydock_registered_names(group)
+    _check_backend_choice(group, registered, choice)
+
+
+def scoring_options(engine):
+    if engine == DEFAULT_ENGINE:
+        # PyDock's 'default' is the same potential as vina.
+        return tuple(name for name in backend_options('scorers', pydock_registered_names('scorers'))
+                     if name != 'default')
+    return ('vina', 'vinardo') if engine in SCORING_ENGINES else ('vina',)
+
 
 class Docking:
     """
     A class for performing molecular docking using AutoDock Vina-compatible engines.
     
-    Supports multiple docking engines including smina, gnina, vina, qvina, and DSDP.
+    Supports PyDock Torch, smina, gnina, vina, qvina, and DSDP.
     
     Attributes:
         _protein_pdbqt: Path to the protein PDBQT file.
@@ -45,15 +137,19 @@ class Docking:
         protein_pdbqt: str | pathlib.Path,
         ligand_pdbqts: collections.abc.Sequence[str | pathlib.Path],
         ligand_smiles: collections.abc.Sequence[str],
-        docking_range: collections.abc.Sequence,
-        exhaustiveness: int = 32,
+        docking_range: collections.abc.Sequence | None,
+        exhaustiveness: int | None = 32,
         num_modes: int = 10,
         scoring: str = "vina",
         output_dir: str | pathlib.Path = "docking_results",
         energy_range: float = 3.0,
-        engine: str = "smina",
+        engine: str = DEFAULT_ENGINE,
         flexible_residues: str = "",
-        cnn_scoring: str = "rescore"
+        cnn_scoring: str = "rescore",
+        *, global_optimizer: str = "monte_carlo", local_optimizer: str | None = "bfgs",
+        search_steps: int | None = DEFAULT_SEARCH_STEPS, device: str = 'cpu', niches: int | None = None,
+        server_job: bool = False, rescoring: str | None = None,
+        ligand_chemistry: collections.abc.Sequence[str | pathlib.Path | None] | None = None,
     ):
         """
         Initialize the Docking class.
@@ -65,21 +161,32 @@ class Docking:
             docking_range: Docking range as [center, size] where:
                 - center is a sequence of 3 floats [x, y, z]
                 - size is a sequence of 3 floats [size_x, size_y, size_z]
-            exhaustiveness: Exhaustiveness of the global search (default: 32).
+            exhaustiveness: Exhaustiveness of the global search (default: 32). None lets PyDock choose.
             num_modes: Maximum number of binding modes to generate (default: 10).
             scoring: Scoring function to use, either 'vina' or 'vinardo' (default: 'vina').
             output_dir: Directory to save docking results (default: 'docking_results').
             energy_range: Maximum energy difference between best and worst binding mode (default: 3.0 kcal/mol).
-            engine: Docking engine to use ('qvina2', 'qvinaw', 'vina-classic', 'vina-new', 'smina', 'DSDP', 'gnina').
-                    - 'smina' (default): Uses bundled smina executable.
+            engine: A name from DOCKING_ENGINES.
+                    - 'pydock' (default): Uses the locally installed PyDock Torch module.
+                    - 'smina': Uses the bundled smina executable.
                     - 'vina-new': Uses bundled Vina with custom scoring support.
                     - 'gnina': Generates job package for server submission (supports CNN scoring).
                     - 'DSDP': Generates job package for server submission.
                     - others: Use system installed executables, forced to 'vina' scoring.
             flexible_residues: Flexible residues specification (e.g., "A:45,A:82,B:120").
-                             Only used when engine is 'smina' or 'gnina'. Empty string means no flexible residues.
+                             Used by PyDock Torch, smina, and gnina. Empty string means no flexible residues.
             cnn_scoring: CNN scoring mode for gnina ('none', 'rescore', 'refinement', 'all').
                         Default is 'rescore'. Only used when engine is 'gnina'.
+            global_optimizer, local_optimizer: PyDock optimizer identifiers. Direct API calls
+                retain the Monte Carlo/BFGS defaults. Pass None to skip final refinement
+                with a global optimizer that does not use a local optimizer during search.
+            search_steps: Number of global search rounds (PyDock only, default: 24). None uses its default.
+            device: 'cpu' or 'cuda' for PyDock. 'cuda' uses the compatible GPU with the most total memory.
+            niches: Requested sub-swarms for a compatible PyDock optimizer. None uses its default.
+            rescoring: Optional PyDock scorer for final pose scoring and ranking.
+            ligand_chemistry: Optional per-ligand 3D SDF/MOL/MOL2/PDB sidecars preserving bond orders and stereo.
+                None entries mean no sidecar. If omitted, existing sidecars next to the PDBQT files
+                are detected using the ligand processor's .sdf naming convention.
         
         Raises:
             FileNotFoundError: If protein PDBQT file doesn't exist.
@@ -88,17 +195,26 @@ class Docking:
         self._protein_pdbqt = pathlib.Path(protein_pdbqt)
         self._ligand_pdbqts = [pathlib.Path(ligand) for ligand in ligand_pdbqts]
         self._ligand_smiles = list(ligand_smiles)
+        if ligand_chemistry is None:
+            self._ligand_chemistry = [path.with_suffix('.sdf') if path.with_suffix('.sdf').is_file() else None
+                                      for path in self._ligand_pdbqts]
+        else:
+            self._ligand_chemistry = [None if path is None else pathlib.Path(path) for path in ligand_chemistry]
         
-        # Validate and store docking range
-        if len(docking_range) != 2:
-            raise ValueError(f"docking_range must contain [center, size], got {len(docking_range)} elements")
-        
-        center, size = docking_range
-        if len(center) != 3:
-            raise ValueError(f"Center must have 3 coordinates (x, y, z), got {len(center)}")
-        if len(size) != 3:
-            raise ValueError(f"Size must have 3 values (size_x, size_y, size_z), got {len(size)}")
-        
+        # Legacy result bundles omit the box. Import does not start a search.
+        if docking_range is None:
+            if not server_job or engine not in ('DSDP', 'gnina'):
+                raise ValueError('A docking range is required for this job.')
+        else:
+            if len(docking_range) != 2:
+                raise ValueError(f"docking_range must contain [center, size], got {len(docking_range)} elements")
+            center, size = docking_range
+            if len(center) != 3:
+                raise ValueError(f"Center must have 3 coordinates (x, y, z), got {len(center)}")
+            if len(size) != 3:
+                raise ValueError(f"Size must have 3 values (size_x, size_y, size_z), got {len(size)}")
+            if not all(math.isfinite(value) for value in (*center, *size)) or any(v <= 0 for v in size):
+                raise ValueError('Docking box values must be finite and sizes must be positive.')
         self._docking_range = docking_range
         
         # Store docking parameters
@@ -107,25 +223,54 @@ class Docking:
         self._energy_range = energy_range
         
         # Validate engine
-        valid_engines = ["qvina2", "qvinaw", "vina-classic", "vina-new", "smina", "DSDP", "gnina"]
-        if engine not in valid_engines:
-            raise ValueError(f"engine must be one of {valid_engines}, got '{engine}'")
+        if engine not in DOCKING_ENGINES:
+            raise ValueError(f"engine must be one of {DOCKING_ENGINES}, got '{engine}'")
         self._engine = engine
+        self._server_job = server_job
+        if rescoring is not None:
+            if engine != DEFAULT_ENGINE:
+                raise ValueError('Rescoring is only supported with BFEE-Docking-Backend.')
+            if not server_job:
+                _check_pydock_choice('scorers', rescoring)
+        self._rescoring = rescoring
 
         # Validate and store scoring function based on engine
-        if self._engine in ["qvina2", "qvinaw", "vina-classic", "DSDP"]:
-            # For these engines, force scoring to 'vina' (as per requirements)
-            # The actual --scoring argument is omitted during execution for these
-            self._scoring = "vina"
-        else:
-            # vina-new, smina, and gnina support custom scoring
-
-            if scoring not in ["vina", "vinardo"]:
-                raise ValueError(f"Scoring must be 'vina' or 'vinardo', got '{scoring}'")
+        if engine == DEFAULT_ENGINE:
+            if not server_job:  # Imported results can come from a server-only scoring plugin.
+                _check_pydock_choice('scorers', scoring)
             self._scoring = scoring
-        
-        # Store flexible residues parameter (only for smina and gnina)
-        self._flexible_residues = flexible_residues if engine in ["smina", "gnina"] else ""
+        elif engine in SCORING_ENGINES:
+            if scoring not in scoring_options(engine):
+                raise ValueError(f"Unsupported scoring function {scoring!r} for {engine}")
+            self._scoring = scoring
+        else:
+            self._scoring = "vina"
+
+        if exhaustiveness is None and engine != DEFAULT_ENGINE:
+            raise ValueError('exhaustiveness is required for this docking engine')
+        if engine == DEFAULT_ENGINE and search_steps is not None and (type(search_steps) is not int or search_steps < 1):
+            raise ValueError('search_steps must be a positive integer')
+        if engine == DEFAULT_ENGINE:
+            if device not in ('cpu', 'cuda'):
+                raise ValueError("device must be 'cpu' or 'cuda'")
+            _check_pydock_choice('global_optimizers', global_optimizer)
+            if local_optimizer is None:
+                caps = GUI_GLOBAL_CAPABILITIES.get(global_optimizer)
+                if caps is not None and caps.requires_local_optimizer:
+                    raise ValueError(f'Global optimizer {global_optimizer!r} requires a local optimizer.')
+            else:
+                _check_pydock_choice('local_optimizers', local_optimizer)
+        if niches is not None:
+            if engine != DEFAULT_ENGINE:
+                raise ValueError('Sub-swarms is only supported with BFEE-Docking-Backend.')
+            if type(niches) is not int or niches < 1:
+                raise ValueError('niches must be a positive integer')
+        self._device = device
+        self._search_steps = search_steps
+        self._niches = niches
+        self._global_optimizer = global_optimizer
+        self._local_optimizer = local_optimizer
+        self._flexible_residues = flexible_residues if engine in FLEXIBLE_ENGINES else ""
         
         # Validate and store CNN scoring mode (only for gnina)
         valid_cnn_modes = ["none", "rescore", "refinement", "all"]
@@ -136,31 +281,40 @@ class Docking:
         # Store output directory as absolute path
         self._output_dir = pathlib.Path(output_dir).resolve()
         
-        # Determine docking executable path or command using third_party_tools
-        # For DSDP and gnina, we don't need a local executable
-        if self._engine not in ["DSDP", "gnina"]:
-            self._docking_executable = third_party_tools.get_docking_executable(self._engine)
-        elif self._engine == "DSDP":
-            self._docking_executable = "DSDP"
-        elif self._engine == "gnina":
-            self._docking_executable = "gnina"
+        if engine == DEFAULT_ENGINE:
+            if not server_job and (importlib.util.find_spec("pydock") is None or importlib.util.find_spec("torch") is None):
+                raise RuntimeError(
+                    "PyDock Torch needs pydock-torch and PyTorch installed in this Python environment. "
+                    "Install BFEE-Docking-Backend locally or choose another docking engine."
+                )
+            self._docking_executable = sys.executable
+        elif engine in ("DSDP", "gnina"):
+            self._docking_executable = engine
+        else:
+            self._docking_executable = third_party_tools.get_docking_executable(engine)
         
         # Validate inputs
         if not self._protein_pdbqt.exists():
             raise FileNotFoundError(f"Protein PDBQT file not found: {self._protein_pdbqt}")
-        
-        # Determine and store docking type
-        self._last_docking_type = "flexible" if (self._engine in ["smina", "gnina"] and self._flexible_residues) else "rigid"
         
         if not self._ligand_pdbqts:
             raise ValueError("Ligand PDBQT list cannot be empty")
         
         if len(self._ligand_smiles) != len(self._ligand_pdbqts):
             raise ValueError(f"Length of ligand_smiles ({len(self._ligand_smiles)}) must match ligand_pdbqts ({len(self._ligand_pdbqts)})")
+        if len(self._ligand_chemistry) != len(self._ligand_pdbqts):
+            raise ValueError(f"Length of ligand_chemistry ({len(self._ligand_chemistry)}) must match ligand_pdbqts ({len(self._ligand_pdbqts)})")
         
         for ligand in self._ligand_pdbqts:
             if not ligand.exists():
                 raise FileNotFoundError(f"Ligand PDBQT file not found: {ligand}")
+        for chemistry in self._ligand_chemistry:
+            if chemistry is None:
+                continue
+            if chemistry.suffix.lower() not in ('.sdf', '.mol', '.mol2', '.pdb'):
+                raise ValueError(f"Ligand chemistry file must be SDF, MOL, MOL2 or PDB: {chemistry}")
+            if not chemistry.exists():
+                raise FileNotFoundError(f"Ligand chemistry file not found: {chemistry}")
         
         # Initialize docking results storage
         self._docking_results = []
@@ -273,13 +427,10 @@ class Docking:
         # Ensure directory exists
         pathlib.Path(file_path).parent.mkdir(parents=True, exist_ok=True)
         
-        try:
-            with open(file_path, 'w', newline='', encoding='utf-8') as f:
-                writer = csv.DictWriter(f, fieldnames=fieldnames)
-                writer.writeheader()
-                writer.writerows(data)
-        except OSError as e:
-            print(f"Error saving CSV: {e}")
+        with open(file_path, 'w', newline='', encoding='utf-8') as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(data)
 
     
     def run_docking(
@@ -288,7 +439,7 @@ class Docking:
     ) -> list[dict]:
 
         """
-        Perform docking for all ligands using AutoDock Vina.
+        Perform docking for all ligands using the selected local engine.
         
         Args:
             progress_callback (callable, optional): A callback function to report progress.
@@ -308,8 +459,11 @@ class Docking:
         Raises:
             FileNotFoundError: If Vina executable is not found (checked in __init__).
         """
-        # Reset combined results cache
+        if self._server_job:
+            raise ValueError('A server job is for packaging or import, not local execution.')
+        # Reset both views before any operation that can fail.
         self._combined_results = None
+        self._clustered_combined_results = None
         
         # Create output directory
         self._output_dir.mkdir(parents=True, exist_ok=True)
@@ -320,28 +474,31 @@ class Docking:
         results = []
         affinity_results = []
         total_ligands = len(self._ligand_pdbqts)
-        
+        run_dir = pathlib.Path(tempfile.mkdtemp(prefix=f'{self._engine}-run-', dir=self._output_dir))
+        receptor = run_dir / self._protein_pdbqt.name
+        shutil.copyfile(self._protein_pdbqt, receptor)
+
         # Run docking for each ligand
         for idx, ligand_pdbqt in enumerate(self._ligand_pdbqts):
             # Report progress
             if progress_callback:
                 progress_callback(idx, total_ligands)
             
-            result = self._dock_single_ligand(
-                ligand_pdbqt=ligand_pdbqt,
-                center=center,
-                size=size,
-                output_dir=self._output_dir,
-                energy_range=self._energy_range
-            )
+            if self._engine == DEFAULT_ENGINE:
+                result = self._dock_with_pydock(
+                    ligand_pdbqt, center, size, run_dir / f"ligand-{idx + 1:04d}",
+                    self._energy_range, receptor, self._ligand_chemistry[idx],
+                )
+            else:
+                ligand_dir = run_dir / f'ligand-{idx + 1:04d}'
+                ligand_dir.mkdir()
+                result = self._dock_single_ligand(
+                    ligand_pdbqt, center, size, ligand_dir, self._energy_range, receptor,
+                )
+                result['receptor'] = receptor
             results.append(result)
             
-            # Parse affinity values from the log file
-            if result['success']:
-                affinity_values = self._parse_affinity_from_log(result['log'])
-                affinity_results.append(affinity_values)
-            else:
-                affinity_results.append([])
+            affinity_results.append(result['affinities'] if result['success'] else [])
         
         # Report completion
         if progress_callback:
@@ -350,7 +507,11 @@ class Docking:
         # Store results for later retrieval
         self._docking_results = results
         self._affinity_results = affinity_results
-        
+        result_types = {result['type'] for result in results if result['success']}
+        self._last_docking_type = (
+            "flexible" if "flexible" in result_types else "rigid" if result_types else None
+        )
+
         # Update combined results cache
         self._update_combined_results()
         
@@ -362,7 +523,8 @@ class Docking:
         center: collections.abc.Sequence[float],
         size: collections.abc.Sequence[float],
         output_dir: pathlib.Path,
-        energy_range: float
+        energy_range: float,
+        receptor: pathlib.Path,
     ) -> dict:
         """
         Perform docking for a single ligand.
@@ -385,7 +547,7 @@ class Docking:
         # Construct docking command
         docking_cmd = [
             str(self._docking_executable),
-            "--receptor", str(self._protein_pdbqt),
+            "--receptor", str(receptor),
             "--ligand", str(ligand_pdbqt),
             "--center_x", str(center[0]),
             "--center_y", str(center[1]),
@@ -399,12 +561,11 @@ class Docking:
             "--energy_range", str(energy_range)
         ]
         
-        # Add scoring parameter for vina-new, smina, and gnina engines
-        if self._engine in ["vina-new", "smina", "gnina"]:
+        if self._engine in SCORING_ENGINES:
             docking_cmd.extend(["--scoring", self._scoring])
         
         # Determine docking type and flexible residue output file
-        is_flexible = self._engine in ["smina", "gnina"] and self._flexible_residues
+        is_flexible = bool(self._flexible_residues)
         docking_type = "flexible" if is_flexible else "rigid"
         out_flex_file = None
         
@@ -442,13 +603,34 @@ class Docking:
                     "[BFEE-Docking] Docking returned success but did not create "
                     "a non-empty output PDBQT file.\n"
                 )
-            if log_text:
-                with open(log_file, 'w') as f:
-                    f.write(log_text)
+            log_file.write_text(log_text)
+            scores = []
+            error = None
+            if success:
+                try:
+                    # Some native smina builds only embed minimizedAffinity in the models.
+                    if self._engine == 'smina' and not (result.stdout or '').strip():
+                        scores = self._pydock_pose_affinities(output_file)
+                    else:
+                        scores = self._parse_affinity_from_log(log_file)
+                    if not scores or len(scores) > self._num_modes:
+                        raise ValueError(f'Invalid number of docking scores in {log_file.name}: {len(scores)}.')
+                    self._validate_server_poses(output_file, len(scores))
+                    if is_flexible:
+                        self._validate_server_poses(out_flex_file, len(scores), flexible=True)
+                except (OSError, ValueError) as exc:
+                    success = False
+                    error = str(exc)
+                    with log_file.open('a') as stream:
+                        stream.write(f'\n[BFEE-Docking] {error}\n')
+            elif not result.returncode:
+                error = 'Docking produced no non-empty output PDBQT file.'
 
             return {
                 'ligand': ligand_pdbqt,
-                'output': output_file,
+                'output': output_file if success else None,
+                'affinities': scores if success else [],
+                'error': error,
                 'log': log_file,
                 'return_code': result.returncode,
                 'success': success,
@@ -461,7 +643,7 @@ class Docking:
         except Exception as e:
             return {
                 'ligand': ligand_pdbqt,
-                'output': output_file,
+                'output': None,
                 'log': log_file,
                 'return_code': -1,
                 'success': False,
@@ -470,6 +652,116 @@ class Docking:
                 'flexible_residue_output': out_flex_file
             }
     
+    def _pydock_settings(self, center, size, energy_range):
+        settings = dict(docking_range=[[float(v) for v in vector] for vector in (center, size)],
+                        flexible_residues=self._flexible_residues, scoring=self._scoring,
+                        num_modes=self._num_modes, energy_range=energy_range, device=self._device,
+                        global_optimizer=self._global_optimizer, local_optimizer=self._local_optimizer)
+        for key in ('exhaustiveness', 'search_steps', 'niches', 'rescoring'):
+            value = getattr(self, f'_{key}')
+            if value is not None:
+                settings[key] = value
+        return settings
+
+    def generate_pydock_job_package(self):
+        if self._engine != DEFAULT_ENGINE:
+            raise ValueError('Select BFEE-Docking-Backend to generate a PyDock job.')
+        return pydock_server.generate(self)
+
+    def load_pydock_results(self, directory):
+        if self._engine != DEFAULT_ENGINE:
+            raise ValueError('Select BFEE-Docking-Backend to import a PyDock job.')
+        return pydock_server.load(self, directory)
+
+    def _dock_with_pydock(self, ligand, center, size, output_dir, energy_range, receptor, chemistry=None):
+        name = ligand.stem
+        log_name = f"{name}_log.txt"
+        flexible = bool(self._flexible_residues)
+        result = {
+            'ligand': ligand, 'receptor': receptor, 'output': None, 'log': None, 'return_code': -1,
+            'success': False, 'type': 'flexible' if flexible else 'rigid',
+            'flexible_residue_output': None, 'affinities': [], 'engine': DEFAULT_ENGINE,
+        }
+        try:
+            # Publish each job as a complete folder, never individual files over an older run.
+            with tempfile.TemporaryDirectory(prefix=".pydock-", dir=output_dir.parent) as temp:
+                work = pathlib.Path(temp) / 'result'
+                work.mkdir()
+                poses = work / f"{name}_out.pdbqt"
+                sides = work / f"{name}_out_flex_res.pdbqt"
+                cmd = [self._docking_executable, '-m', 'bfee_docking._pydock_worker',
+                       *worker_args(self._pydock_settings(center, size, energy_range), receptor, ligand, poses, sides,
+                                    chemistry)]
+                try:
+                    process = subprocess.run(
+                        cmd, capture_output=True, encoding="utf-8", errors="replace", check=False,
+                        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                    )
+                    result.update(return_code=process.returncode, stdout=process.stdout, stderr=process.stderr)
+                    if process.returncode != 0:
+                        raise RuntimeError("PyDock Torch did not complete successfully.")
+                    affinities = self._pydock_pose_affinities(poses)
+                    if len(affinities) > self._num_modes:
+                        raise ValueError("PyDock Torch returned more poses than requested.")
+                    if flexible:
+                        flexible_pose.validate_named_models(sides, len(affinities))
+                except (OSError, ValueError, RuntimeError) as exc:
+                    result['error'] = str(exc)
+                    work = pathlib.Path(temp) / 'diagnostic'
+                    work.mkdir()
+                log_parts = [result.get('stdout', '').rstrip()]
+                if result.get('stderr'):
+                    log_parts.append("[stderr]\n" + result['stderr'].rstrip())
+                if result.get('error'):
+                    log_parts.append("[BFEE-Docking] " + result['error'])
+                (work / log_name).write_text("\n".join(part for part in log_parts if part) + "\n", encoding="utf-8")
+                work.rename(output_dir)
+                result['log'] = output_dir / log_name
+                if 'error' not in result:
+                    result.update(success=True, output=output_dir / poses.name, affinities=affinities)
+                    if flexible:
+                        result['flexible_residue_output'] = output_dir / sides.name
+        except OSError as exc:
+            diagnostic = f"Could not publish PyDock result at {output_dir}: {exc}"
+            result['error'] = '\n'.join(part for part in (result.get('error'), diagnostic) if part)
+        return result
+
+    def _pydock_pose_affinities(self, path):
+        """Read one finite score per complete, sequential MODEL in a PyDock output."""
+        if not path.is_file():
+            raise ValueError(f"PyDock Torch did not write {path.name}.")
+        affinities = []
+        model = None
+        atoms = []
+        affinity = None
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                if line.startswith('MODEL '):
+                    number = line[6:].strip()
+                    if model is not None or number != str(len(affinities) + 1):
+                        raise ValueError(f"Unexpected model number in {path.name}.")
+                    model = number
+                    atoms = []
+                    affinity = None
+                elif line.startswith('REMARK minimizedAffinity'):
+                    fields = line.split()
+                    if model is None or affinity is not None or len(fields) != 3:
+                        raise ValueError(f"Unexpected affinity record in {path.name}.")
+                    affinity = float(fields[2])
+                elif line.startswith(('ATOM', 'HETATM')):
+                    if model is None:
+                        raise ValueError(f"Atom outside a MODEL in {path.name}.")
+                    atoms.append(line)
+                elif line.startswith('ENDMDL'):
+                    if (model is None or affinity is None or not math.isfinite(affinity) or not atoms
+                            or len(self._pdbqt_coordinates(atoms)) != len(atoms)):
+                        raise ValueError(f"Incomplete or invalid MODEL in {path.name}.")
+                    affinities.append(affinity)
+                    model = None
+        if model is not None or not affinities:
+            raise ValueError(f"No complete PyDock Torch poses in {path.name}.")
+        return affinities
+
     def _parse_affinity_from_log(self, log_file_path: str | pathlib.Path) -> list[float]:
         """
         Parse affinity values from a docking log file.
@@ -542,19 +834,24 @@ class Docking:
         if table_start_idx == -1:
             return []
             
-        for line in lines[table_start_idx + 2:]:
-            line = line.strip()
-            if not line or line.startswith('===') or line.startswith('---'):
-                continue
-            
+        for line in lines[table_start_idx + 1:]:
             parts = line.split()
-            if len(parts) >= 2:
-                try:
-                    affinity_values.append(float(parts[1]))
-                except ValueError:
-                    continue
-            else:
+            if not parts:
+                continue
+            if len(parts) < 2 or not parts[0].isascii() or not parts[0].isdecimal():
+                if affinity_values:
+                    break
+                continue
+            # Keep the score list aligned with the consecutive pose numbers.
+            if int(parts[0]) != len(affinity_values) + 1:
                 break
+            try:
+                affinity = float(parts[1])
+            except ValueError:
+                break
+            if not math.isfinite(affinity):
+                break
+            affinity_values.append(affinity)
         
         return affinity_values
 
@@ -566,10 +863,11 @@ class Docking:
             parts = line.strip().split()
             if len(parts) >= 2 and parts[0].endswith('.pdbqt'):
                 try:
-                    # Second column is affinity
-                    affinity_values.append(float(parts[1]))
+                    affinity = float(parts[1])
                 except ValueError:
                     continue
+                if math.isfinite(affinity):
+                    affinity_values.append(affinity)
         
         return affinity_values
 
@@ -641,6 +939,7 @@ class Docking:
             })
             
         self._combined_results = combined_results
+        self._clustered_combined_results = None
 
     def get_combined_results(self) -> list[dict]:
         """
@@ -676,6 +975,12 @@ class Docking:
             
         return sorted(results, key=get_affinity_key)
     
+    def get_score_unit(self) -> str | None:
+        # Match PyDock's VINA_NAMES without loading the backend into Qt.
+        if self._engine == DEFAULT_ENGINE and (self._rescoring or self._scoring) not in PYDOCK_VINA_SCORERS:
+            return None
+        return 'kcal/mol'
+
     def get_last_docking_type(self) -> str | None:
         """
         Get the type of the last docking run.
@@ -725,8 +1030,12 @@ class Docking:
             )
         
         # Get the output PDBQT file for the specified ligand
-        output_pdbqt = self._docking_results[ligand_index]['output']
-        
+        result = self._docking_results[ligand_index]
+        pydock_server.verify_imported_files(result, 'output', 'log')
+        output_pdbqt = result['output']
+        if output_pdbqt is None:
+            raise FileNotFoundError(f"No docking poses were produced for ligand {ligand_index}.")
+
         # Validate pose index
         if pose_index < 0:
             raise IndexError(f"pose_index must be non-negative, got {pose_index}")
@@ -734,19 +1043,7 @@ class Docking:
         # Use shared parsing function to get ATOM lines
         atom_lines = self._parse_pdbqt_model_atoms(output_pdbqt, pose_index)
         
-        # Parse coordinates from ATOM/HETATM lines
-        # PDB/PDBQT format: columns 31-38 (x), 39-46 (y), 47-54 (z)
-        coordinates = []
-        for line in atom_lines:
-            if line.startswith(('ATOM', 'HETATM')) and len(line) >= 54:
-                try:
-                    x = float(line[30:38].strip())
-                    y = float(line[38:46].strip())
-                    z = float(line[46:54].strip())
-                    coordinates.append([x, y, z])
-                except ValueError:
-                    continue
-        
+        coordinates = self._pdbqt_coordinates(atom_lines)
         # Check if we have valid positions
         if len(coordinates) == 0:
             raise ValueError(
@@ -775,77 +1072,58 @@ class Docking:
         
         return center, length
 
-    def _create_protein_without_flex_residues(self, output_path: pathlib.Path) -> pathlib.Path:
-        """
-        Create a temporary protein PDB file with flexible residue sidechains removed.
-        
-        Uses MDAnalysis to read the protein PDBQT, remove only the sidechain atoms 
-        (non-backbone atoms) belonging to flexible residues, and write the result 
-        to a new PDB file for PyMOL visualization. Backbone atoms (N, CA, C, O) 
-        are preserved to maintain protein chain connectivity.
-        
-        Args:
-            output_path: Directory to save the temporary protein file.
-        
-        Returns:
-            pathlib.Path: Path to the temporary protein PDB file.
-        
-        Note:
-            The flexible residues are parsed from self._flexible_residues format:
-            "A:45,A:82,B:120" -> [(A, 45), (A, 82), (B, 120)]
-            
-            Backbone atoms preserved: N, CA, C, O
-            Sidechain atoms removed: All other atoms in the flexible residues
-        """
-        # Parse flexible residues from format "A:45,A:82,B:120"
-        flex_res_list = []
-        for res_spec in self._flexible_residues.split(","):
-            res_spec = res_spec.strip()
-            if ":" in res_spec:
-                chain_id, res_num = res_spec.split(":")
-                flex_res_list.append((chain_id.strip(), int(res_num.strip())))
-        
-        if not flex_res_list:
-            # No flexible residues to remove, return original protein
-            return self._protein_pdbqt
-        
-        # Load protein with MDAnalysis
-        u = MDAnalysis.Universe(str(self._protein_pdbqt))
-        
-        # Build selection string to exclude sidechain atoms of flexible residues
-        # Keep backbone atoms (N, CA, C, O) but remove sidechain atoms
-        # Format: "not ((resid 45 and (segid A or chainID A)) and not backbone)"
-        # Note: In PDBQT, chain ID is often in 'segid' or 'chainID' field
-        exclusion_parts = []
-        for chain_id, res_num in flex_res_list:
-            # Select sidechain atoms only (not backbone) for each flexible residue
-            # Try both segid and chainID as MDAnalysis may use either depending on file format
-            exclusion_parts.append(
-                f"((resid {res_num} and (segid {chain_id} or chainID {chain_id})) and not backbone)"
-            )
-        
-        if exclusion_parts:
-            selection_str = "not (" + " or ".join(exclusion_parts) + ")"
+    @staticmethod
+    def _pdbqt_coordinates(atom_lines):
+        coordinates = []
+        for line in atom_lines:
+            if line.startswith(('ATOM', 'HETATM')) and len(line) >= 54:
+                try:
+                    xyz = [float(line[start:start + 8]) for start in (30, 38, 46)]
+                except ValueError:
+                    continue
+                if all(math.isfinite(value) for value in xyz):
+                    coordinates.append(xyz)
+        return coordinates
+
+    def _create_protein_without_flex_residues(
+        self, output_path: pathlib.Path, receptor: pathlib.Path, pose_file: pathlib.Path | None = None
+    ) -> pathlib.Path:
+        """Remove only the sidechains represented by the selected native pose."""
+        def residue(line):
+            # A hetero residue can reuse a protein's chain and sequence number.
+            key = (line[21:22].strip(), line[22:27].strip())
+            return (*key, line[17:20].strip()) if pose_file is not None else key
+
+        if pose_file is not None:
+            # Native engines can skip requested residues. Old jobs may lack configuration.
+            with pose_file.open() as stream:
+                selected = {residue(line) for line in stream if line.startswith(('ATOM', 'HETATM'))}
+            if not selected:
+                raise ValueError('No flexible residue atoms in the selected pose.')
         else:
-            selection_str = "all"
-        
-        # Select atoms excluding sidechain atoms of flexible residues
-        try:
-            atoms_to_keep = u.select_atoms(selection_str)
-        except Exception:
-            # Fallback: try simpler selection without chainID
-            exclusion_parts = []
-            for chain_id, res_num in flex_res_list:
-                # Exclude sidechain atoms only
-                exclusion_parts.append(f"(resid {res_num} and not backbone)")
-            selection_str = "not (" + " or ".join(exclusion_parts) + ")"
-            atoms_to_keep = u.select_atoms(selection_str)
-        
-        # Write to temporary PDB file (PDB is more compatible with PyMOL)
-        temp_protein_path = output_path / f"protein_no_flex_sidechain_{self._protein_pdbqt.stem}.pdb"
-        atoms_to_keep.write(str(temp_protein_path))
-        
-        return temp_protein_path
+            selected = {tuple(part.strip() for part in spec.split(':', 1))
+                        for spec in self._flexible_residues.split(',') if ':' in spec}
+            if not selected:
+                return receptor
+
+        missing = selected.copy()
+        backbone = {'N', 'CA', 'C', 'O', 'OXT', 'OT1', 'OT2'}
+        target = output_path / f'protein_no_flex_sidechain_{receptor.stem}.pdb'
+        with receptor.open() as source, target.open('w') as preview:
+            for line in source:
+                if line.startswith(('ATOM', 'HETATM')):
+                    key = residue(line)
+                    if key in selected and (pose_file is not None or line.startswith('ATOM')):
+                        missing.discard(key)
+                        if line[12:16].strip() not in backbone:
+                            continue
+                    # Omit the PDBQT charge/type columns from the PDB preview.
+                    preview.write(line.rstrip('\r\n')[:66] + '\n')
+                elif line.startswith(('TER', 'END')):
+                    preview.write(line)
+        if missing:
+            raise ValueError(f'Flexible residues not found in the receptor: {sorted(missing)}')
+        return target
 
     def _parse_pdbqt_model_atoms(
         self, 
@@ -919,15 +1197,22 @@ class Docking:
                         in_desired_model = False
                         
                 elif line.startswith('ENDMDL'):
-                    # Do not break or reset here - continue to find other blocks
-                    # with the same MODEL ID (for flexible residues)
-                    pass
+                    # A later block may repeat this model number for another residue.
+                    in_desired_model = False
                 
                 elif in_desired_model:
                     if line.startswith(('ATOM', 'HETATM')):
                         lines.append(line)
                         
         return lines
+
+    @staticmethod
+    def _server_ligand_name(index, width, path):
+        # Keep ordinary legacy names. The original path is always recorded in index.csv.
+        prefix = f'ligand_{index:0{width}d}'
+        if re.fullmatch(r'[A-Za-z0-9_.-]+', path.name):
+            return f'{prefix}_{path.name}'
+        return f'{prefix}.pdbqt'
 
     def generate_dsdp_job_package(self) -> str:
         """
@@ -946,8 +1231,10 @@ class Docking:
         import csv
         
         # Create job directory
-        job_dir = self._output_dir / "dsdp_job"
-        job_dir.mkdir(parents=True, exist_ok=True)
+        self._output_dir.mkdir(parents=True, exist_ok=True)
+        if self._docking_range is None:
+            raise ValueError('Set a docking range before generating a job.')
+        job_dir = pathlib.Path(tempfile.mkdtemp(prefix='dsdp_job-', dir=self._output_dir))
         
         # Create ligands subdirectory
         ligands_dir = job_dir / "ligands"
@@ -989,9 +1276,7 @@ class Docking:
         pad_width = max(pad_width, 4)
         
         for idx, (ligand_path, smiles) in enumerate(zip(self._ligand_pdbqts, self._ligand_smiles)):
-            # Use safe filename with dynamic padding
-            # f"{val:0{width}d}" is the syntax for dynamic width
-            safe_name = f"ligand_{idx + 1:0{pad_width}d}_{ligand_path.name}"
+            safe_name = self._server_ligand_name(idx + 1, pad_width, ligand_path)
             dest_path = ligands_dir / safe_name
             shutil.copy2(ligand_path, dest_path)
             
@@ -1071,8 +1356,10 @@ class Docking:
         import csv
         
         # Create job directory
-        job_dir = self._output_dir / "gnina_job"
-        job_dir.mkdir(parents=True, exist_ok=True)
+        self._output_dir.mkdir(parents=True, exist_ok=True)
+        if self._docking_range is None:
+            raise ValueError('Set a docking range before generating a job.')
+        job_dir = pathlib.Path(tempfile.mkdtemp(prefix='gnina_job-', dir=self._output_dir))
         
         # Create ligands subdirectory
         ligands_dir = job_dir / "ligands"
@@ -1110,7 +1397,7 @@ class Docking:
         is_flexible = self._flexible_residues != ""
         
         for idx, (ligand_path, smiles) in enumerate(zip(self._ligand_pdbqts, self._ligand_smiles)):
-            safe_name = f"ligand_{idx + 1:0{pad_width}d}_{ligand_path.name}"
+            safe_name = self._server_ligand_name(idx + 1, pad_width, ligand_path)
             dest_path = ligands_dir / safe_name
             shutil.copy2(ligand_path, dest_path)
             
@@ -1144,7 +1431,7 @@ class Docking:
             
             if is_flexible:
                 out_flex = f"results/{stem_name}_out_flex_res.pdbqt"
-                cmd_parts.extend(["--flexres", self._flexible_residues])
+                cmd_parts.extend(["--flexres", shlex.quote(self._flexible_residues)])
                 cmd_parts.extend(["--out_flex", f"\"{out_flex}\""])
             
             # Redirect stdout to log file (since gnina/smina prints to stdout)
@@ -1181,6 +1468,41 @@ class Docking:
             
         return str(job_dir)
 
+    @classmethod
+    def _validate_server_poses(cls, path, count, *, flexible=False):
+        """Accept a single unlabelled pose, or consecutive, complete MODELs.
+
+        Native flexible output may repeat a model number for each residue.
+        The first model number is not necessarily 1.
+        """
+        previous = current = None
+        models = atoms = 0
+        with path.open() as stream:
+            for line in stream:
+                if line.startswith('MODEL'):
+                    fields = line.split()
+                    if current is not None or atoms or len(fields) != 2 or not fields[1].isdecimal():
+                        raise ValueError(f'Invalid MODEL in {path.name}.')
+                    current = int(fields[1])
+                    if previous is None or current == previous + 1:
+                        models += 1
+                    elif not flexible or current != previous:
+                        raise ValueError(f'Unexpected MODEL sequence in {path.name}.')
+                elif line.startswith(('ATOM', 'HETATM')):
+                    if (models and current is None) or not cls._pdbqt_coordinates([line]):
+                        raise ValueError(f'Invalid pose coordinates in {path.name}.')
+                    atoms += 1
+                elif line.startswith('ENDMDL'):
+                    if current is None or not atoms:
+                        raise ValueError(f'Empty or unmatched MODEL in {path.name}.')
+                    previous, current, atoms = current, None, 0
+        if current is not None:
+            raise ValueError(f'Incomplete MODEL in {path.name}.')
+        if not models and atoms:
+            models = 1
+        if models != count:
+            raise ValueError(f'{path.name} contains {models} poses for {count} scores.')
+
     def load_dsdp_results(self, result_dir: str | pathlib.Path) -> list[dict]:
         """
         Load docking results from a DSDP or Gnina job directory.
@@ -1195,10 +1517,11 @@ class Docking:
             list[dict]: List of docking results.
         """
         import csv
-        result_dir = pathlib.Path(result_dir)
+        result_dir = pathlib.Path(result_dir).resolve()
         index_path = result_dir / "index.csv"
         
-        print(f"Loading DSDP results from: {result_dir}")
+        packaged_receptor = result_dir / 'receptor.pdbqt'
+        print(f"Loading server results from: {result_dir}")
         if not index_path.exists():
             print(f"Error: index.csv not found at {index_path}")
             raise FileNotFoundError(f"index.csv not found in {result_dir}. Cannot Map results safely.")
@@ -1216,58 +1539,44 @@ class Docking:
                       f"flexible_residues={config_data.get('flexible_residues', '')}")
                 
                 # Update internal settings from config
-                if config_data.get('flexible_residues'):
-                    self._flexible_residues = config_data['flexible_residues']
-                    print(f"Flexible residues restored: {self._flexible_residues}")
+                self._flexible_residues = config_data.get('flexible_residues') or ''
                 if config_data.get('scoring'):
                     self._scoring = config_data['scoring']
-            except Exception as e:
-                print(f"Warning: Failed to load docking config: {e}")
+            except (OSError, ValueError, AttributeError) as e:
+                raise ValueError(f'Invalid docking configuration: {e}') from e
         else:
+            self._flexible_residues = ''
             print("No docking_config.json found, using defaults")
             
-        # Read index to map filenames to original context
-        # We store multiple keys to help matching: 
-        # 1. Full original path (normalized)
-        # 2. Filename only
-        index_map_path = {} 
+        # A copied job can contain paths from another operating system. Match
+        # by path and SMILES first, then accept only an unambiguous name match.
+        index_map_path = {}
         index_map_name = {}
-        
-        with open(index_path, "r", encoding="utf-8") as f:
-            reader = csv.DictReader(f)
-            for row in reader:
-                # Normalize path for better matching
-                orig_path_str = str(pathlib.Path(row["OriginalPath"])).lower().replace('\\', '/')
-                entry_data = {
-                    "safe_filename": row["Filename"],
-                    "smiles": row["SMILES"]
-                }
-                index_map_path[orig_path_str] = entry_data
-                
-                # Also map by just the filename for fallback
-                orig_name = pathlib.Path(row["OriginalPath"]).name
-                index_map_name[orig_name] = entry_data
+        with open(index_path, "r", encoding="utf-8", newline="") as f:
+            for row in csv.DictReader(f):
+                original = row["OriginalPath"].replace('\\', '/')
+                name = original.rsplit('/', 1)[-1]
+                smiles = row["SMILES"].strip()
+                index_map_path.setdefault((original, smiles), []).append(row["Filename"])
+                index_map_name.setdefault((name, smiles), []).append(row["Filename"])
 
-        print(f"Index loaded with {len(index_map_path)} entries.")
+        print(f"Index loaded with {sum(map(len, index_map_path.values()))} entries.")
         
+        # Older packages may omit the receptor. Pin the actual fallback file too.
+        receptor = packaged_receptor if packaged_receptor.is_file() else self._protein_pdbqt.resolve()
+        receptor_hash = digest(receptor)
+        configured_type = (config_data or {}).get('docking_type')
+        if not configured_type and (config_data or {}).get('flexible_residues'):
+            configured_type = 'flexible'
         loaded_results = []
         affinity_results = []
         
         # We iterate over the ligands currently configured in this Docking instance
-        for ligand_path in self._ligand_pdbqts:
-            # Prepare lookup keys
-            ligand_path_str = str(ligand_path).lower().replace('\\', '/')
-            ligand_name = ligand_path.name
-            
-            # Try exact path match first, then filename match
-            entry = index_map_path.get(ligand_path_str)
-            if not entry:
-                entry = index_map_name.get(ligand_name)
-                if entry:
-                    print(f"Match found by filename for {ligand_name}")
-                else:
-                    print(f"Warning: No index entry found for {ligand_name} (path: {ligand_path})")
-            
+        for ligand_path, smiles in zip(self._ligand_pdbqts, self._ligand_smiles):
+            ligand_path_str = ligand_path.as_posix()
+            smiles = smiles.strip()
+            matches = index_map_path.get((ligand_path_str, smiles)) or index_map_name.get((ligand_path.name, smiles), [])
+
             result_data = {
                 'ligand': ligand_path,
                 'output': None,
@@ -1277,67 +1586,52 @@ class Docking:
                 'type': 'rigid'
             }
             
+            result_data['receptor'] = receptor
             affinities = []
             
-            if entry:
-                safe_filename = entry["safe_filename"]
+            if len(matches) == 1:
+                safe_filename = matches[0]
                 # safe_filename usually looks like "ligand_0001_name.pdbqt"
                 # We need to construct the output filenames carefully
                 stem = pathlib.Path(safe_filename).stem
                 out_pdbqt_name = f"{stem}_out.pdbqt"
                 out_log_name = f"{stem}_log.txt"
                 
-                # Check possibilities: result_dir/results/FILE or result_dir/FILE
-                file_locs = [
-                    result_dir / "results" / out_pdbqt_name,
-                    result_dir / out_pdbqt_name
-                ]
-                
-                found_out = None
-                for loc in file_locs:
-                    if loc.exists():
-                        found_out = loc
-                        break
-                        
-                log_locs = [
-                    result_dir / "results" / out_log_name,
-                    result_dir / out_log_name
-                ]
-                
-                found_log = None
-                for loc in log_locs:
-                    if loc.exists():
-                        found_log = loc
-                        break
-                
-                if found_out and found_log:
-                    result_data['output'] = found_out
+                # Legacy jobs can split these files across the two supported locations.
+                names = (out_pdbqt_name, out_log_name, f'{stem}_out_flex_res.pdbqt')
+                locations = [[folder / name for folder in (result_dir / 'results', result_dir)
+                              if (folder / name).is_file()] for name in names]
+                if any(len(paths) > 1 for paths in locations):
+                    result_data['error'] = f'Ambiguous output files for {safe_filename}.'
+                elif locations[0] and locations[1]:
+                    found_out, found_log, sides = (paths[0] if paths else None for paths in locations)
                     result_data['log'] = found_log
-                    result_data['success'] = True
-                    affinities = self._parse_affinity_from_log(found_log)
-                    if not affinities:
-                         print(f"Warning: Log found for {ligand_name} but no affinities parsed. path: {found_log}")
-                    
-                    # Check for flexible residues output
-                    out_flex_name = f"{stem}_out_flex_res.pdbqt"
-                    flex_locs = [
-                        result_dir / "results" / out_flex_name,
-                        result_dir / out_flex_name
-                    ]
-                    
-                    found_flex = None
-                    for loc in flex_locs:
-                        if loc.exists():
-                            found_flex = loc
-                            break
-                    
-                    if found_flex:
-                        result_data['type'] = 'flexible'
-                        result_data['flexible_residue_output'] = found_flex
-                        print(f"Found flexible residues for {ligand_name}")
+                    flexible = configured_type == 'flexible' or (not configured_type and sides is not None)
+                    try:
+                        hashes = dict(receptor=receptor_hash, output=digest(found_out), log=digest(found_log))
+                        scores = self._parse_affinity_from_log(found_log)
+                        if not scores:
+                            raise ValueError(f'No docking scores found in {found_log.name}.')
+                        self._validate_server_poses(found_out, len(scores))
+                        if flexible:
+                            if sides is None:
+                                raise ValueError(f'Missing flexible residue file: {names[2]}.')
+                            hashes['flexible_residue_output'] = digest(sides)
+                            self._validate_server_poses(sides, len(scores), flexible=True)
+                    except (OSError, ValueError) as exc:
+                        result_data['error'] = str(exc)
+                    else:
+                        result_data.update(output=found_out, success=True, server_hashes=hashes)
+                        affinities = scores
+                        if flexible:
+                            result_data.update(type='flexible', flexible_residue_output=sides)
                 else:
-                    print(f"Warning: Output/Log file missing for {ligand_name}. Expected at {result_dir / 'results' / out_log_name}")
-            
+                    result_data['error'] = f"Missing output PDBQT or log for {safe_filename}."
+            elif matches:
+                result_data['error'] = "Multiple matching ligands in index.csv."
+            else:
+                result_data['error'] = "No matching ligand path or filename and SMILES in index.csv."
+
             loaded_results.append(result_data)
             affinity_results.append(affinities)
             
@@ -1460,68 +1754,64 @@ class Docking:
                     f"Valid range: [0, {num_poses - 1}] ({num_poses} poses available)"
                 )
         
-        # Prepare output directory
-        output_path = pathlib.Path(output_dir)
-        output_path.mkdir(parents=True, exist_ok=True)
-        
-        # Initialize result dictionary
-        result_files = {}
-        
-        # 1. Copy protein PDBQT as rigid_protein.pdb
-        rigid_protein_path = output_path / "rigid_protein.pdb"
-        with open(self._protein_pdbqt, 'r') as src:
-            with open(rigid_protein_path, 'w') as dst:
-                dst.write(src.read())
-        result_files['rigid_protein'] = rigid_protein_path
-        
-        # 2. Extract ligand PDB using _parse_pdbqt_model_atoms
         docking_result = self._docking_results[ligand_index]
+        pydock_server.verify_imported_files(docking_result, 'output', 'receptor', 'flexible_residue_output', 'log')
         output_pdbqt = docking_result['output']
-        
+        if output_pdbqt is None:
+            raise FileNotFoundError(f"No docking poses were produced for ligand {ligand_index}.")
         ligand_atom_lines = self._parse_pdbqt_model_atoms(output_pdbqt, pose_index)
-        ligand_pdb_path = output_path / "ligand.pdb"
-        with open(ligand_pdb_path, 'w') as f:
-            f.write(''.join(ligand_atom_lines))
-        result_files['ligand'] = ligand_pdb_path
-        
-        # 3. Output ligand SMILES
-        ligand_smi_path = output_path / "ligand.smi"
-        smiles = self._ligand_smiles[ligand_index]
-        with open(ligand_smi_path, 'w') as f:
-            f.write(smiles)
-        result_files['ligand_smi'] = ligand_smi_path
-        
-        # 4. For flexible docking, extract flexible residue PDB
+        if not ligand_atom_lines:
+            raise IndexError(f"Pose {pose_index} is not available for ligand {ligand_index}.")
+
+        # Resolve the flex content before overwriting the prior export. In particular,
+        # a missing PyDock pose or an identity mismatch must not silently fall back.
+        receptor_path = docking_result.get('receptor', self._protein_pdbqt)
         docking_type = docking_result.get('type', 'rigid')
         flex_res_output = docking_result.get('flexible_residue_output')
-        
-        if docking_type == "flexible" and flex_res_output and pathlib.Path(flex_res_output).exists():
-            # Check if the flex residue file has valid ATOM/HETATM lines
-            try:
-                with open(flex_res_output, 'r') as f:
-                    content = f.read()
-                has_atoms = any(
-                    line.startswith(('ATOM', 'HETATM')) 
-                    for line in content.splitlines()
-                )
-                
-                if has_atoms:
-                    # Use _parse_pdbqt_model_atoms to extract flexible residue atoms
-                    flex_atom_lines = self._parse_pdbqt_model_atoms(
-                        pathlib.Path(flex_res_output), 
-                        pose_index
-                    )
-                    
-                    flexible_residue_path = output_path / "flexible_residues.pdb"
-                    with open(flexible_residue_path, 'w') as f:
-                        f.write(''.join(flex_atom_lines))
-                    result_files['flexible_residue'] = flexible_residue_path
-            except Exception as e:
-                print(f"Warning: Could not extract flexible residues: {e}")
-        
+        flex_content = None
+        if docking_type == 'flexible' and docking_result.get('engine') == DEFAULT_ENGINE:
+            if flex_res_output is None or not pathlib.Path(flex_res_output).is_file():
+                raise FileNotFoundError(f"PyDock flexible pose file not found: {flex_res_output}")
+            flex_content = flexible_pose.export_pydock_pose(
+                self._docking_executable, flex_res_output, pose_index, receptor_path
+            )
+        elif docking_type == 'flexible':
+            if not flex_res_output or not pathlib.Path(flex_res_output).is_file():
+                raise FileNotFoundError(f'Flexible residue file not found: {flex_res_output}')
+            atoms = self._parse_pdbqt_model_atoms(pathlib.Path(flex_res_output), pose_index)
+            if not atoms or len(self._pdbqt_coordinates(atoms)) != len(atoms):
+                raise ValueError(f'Missing or invalid flexible residues for pose {pose_index}.')
+            flex_content = ''.join(atoms)
+
+        output_path = pathlib.Path(output_dir)
+        output_path.mkdir(parents=True, exist_ok=True)
+        result_files = {
+            'rigid_protein': output_path / 'rigid_protein.pdb',
+            'ligand': output_path / 'ligand.pdb',
+            'ligand_smi': output_path / 'ligand.smi',
+        }
+        sides = output_path / 'flexible_residues.pdb'
+        if flex_content is not None:
+            result_files['flexible_residue'] = sides
+        marker = output_path / flexible_pose.MD_EXPORT_INCOMPLETE
+        with tempfile.TemporaryDirectory(prefix='.pose-export-', dir=output_path) as temp:
+            stage = pathlib.Path(temp)
+            shutil.copyfile(receptor_path, stage / 'rigid_protein.pdb')
+            (stage / 'ligand.pdb').write_text(''.join(ligand_atom_lines), encoding='utf-8')
+            (stage / 'ligand.smi').write_text(self._ligand_smiles[ligand_index], encoding='utf-8')
+            if flex_content is not None:
+                (stage / sides.name).write_text(flex_content, encoding='utf-8')
+
+            # Keep the marker on an interrupted publish so MD Prepper cannot mix poses.
+            marker.touch()
+            if flex_content is None:
+                sides.unlink(missing_ok=True)
+            for target in result_files.values():
+                (stage / target.name).replace(target)
+            marker.unlink()
         return result_files
 
-    def open_results(self, ligand_index: int, pose_index: int) -> None:
+    def open_results(self, ligand_index: int, pose_index: int) -> subprocess.Popen:
         """
         Open docking results in PyMOL with orthoscopic view.
         
@@ -1563,11 +1853,15 @@ class Docking:
         
         # Get docking result for the specified ligand
         docking_result = self._docking_results[ligand_index]
+        pydock_server.verify_imported_files(docking_result, 'output', 'receptor', 'flexible_residue_output', 'log')
         output_pdbqt = docking_result['output']
         docking_type = docking_result.get('type', 'rigid')
         flex_res_output = docking_result.get('flexible_residue_output')
-        
-        # Check if output file exists
+        receptor_path = docking_result.get('receptor', self._protein_pdbqt)
+        pydock_flex = docking_type == 'flexible' and docking_result.get('engine') == DEFAULT_ENGINE
+
+        if output_pdbqt is None:
+            raise FileNotFoundError(f"No docking poses were produced for ligand {ligand_index}.")
         if not output_pdbqt.exists():
             raise FileNotFoundError(f"Output PDBQT file not found: {output_pdbqt}")
         
@@ -1587,100 +1881,48 @@ class Docking:
                     f"Valid range: [0, {num_poses - 1}] ({num_poses} poses available)"
                 )
         
-        # Get ligand name for PyMOL object naming
-        ligand_name = output_pdbqt.stem
-        
-        # Determine which protein to load and build PyMOL command
-        # Check if flexible residue file has valid content (non-empty with ATOM/HETATM lines)
-        use_flexible_mode = False
-        if docking_type == "flexible" and flex_res_output and flex_res_output.exists():
-            # Check if the flex residue file has valid ATOM/HETATM lines
-            try:
-                with open(flex_res_output, 'r') as f:
-                    content = f.read()
-                has_atoms = any(
-                    line.startswith(('ATOM', 'HETATM')) 
-                    for line in content.splitlines()
-                )
-                if has_atoms:
-                    use_flexible_mode = True
-                else:
-                    print(f"Note: Flexible residue file is empty or has no valid atoms. "
-                          f"Falling back to rigid docking visualization.")
-            except Exception as e:
-                print(f"Warning: Could not read flexible residue file: {e}. "
-                      f"Falling back to rigid docking visualization.")
-        
+        if not pathlib.Path(receptor_path).is_file():
+            raise FileNotFoundError(f"Receptor PDBQT file not found: {receptor_path}")
+        use_flexible_mode = docking_type == 'flexible'
         if use_flexible_mode:
-            # Flexible docking: create protein without flex residues and extract flex residues for specific pose
-            protein_to_load = self._create_protein_without_flex_residues(self._output_dir)
-            
-            # Extract the specific pose from flexible residue file to ensure all residues are loaded
-            # This solves the issue where PyMOL only displays the first residue from smina's output
-            flex_res_extracted = self._extract_flex_residues_pose(
-                pathlib.Path(flex_res_output), 
-                ligand_index,
-                pose_index, 
-                self._output_dir
-            )
-            flex_res_name = "flex_residues"
-            
-            # Construct PyMOL command for flexible docking
-            # Note: The extracted file contains only the specified pose, so we load it directly
-            # without needing to select a specific state
-            # Use 'frame' to switch to specific state and 'set all_states, off' to hide other states
-            pymol_cmd = [
-                "pymol",
-                "-d",
-                (
-                    f"set orthoscopic, on; "
-                    f"load {protein_to_load}, protein; "
-                    f"load {output_pdbqt}, {ligand_name}; "
-                    f"load {flex_res_extracted}, {flex_res_name}; "
-                    f"set all_states, off; "
-                    f"frame {pymol_state}; "
-                    f"hide everything, {ligand_name}; "
-                    f"show sticks, {ligand_name}; "
-                    f"show sticks, {flex_res_name}; "
-                    f"zoom"
-                )
-            ]
-            
-            print(f"Opening PyMOL GUI for FLEXIBLE docking result")
-            print(f"Ligand {ligand_index} (SMILES: {self._ligand_smiles[ligand_index]})")
-            print(f"Binding mode: {pose_index} (PyMOL state {pymol_state})")
-            print(f"Protein (flex residues removed): {protein_to_load}")
-            print(f"Ligand output: {output_pdbqt}")
-            print(f"Flexible residues (extracted): {flex_res_extracted}")
-        else:
-            # Rigid docking: use original protein
-            # Use 'frame' to switch to specific state and 'set all_states, off' to hide other states
-            pymol_cmd = [
-                "pymol",
-                "-d",
-                (
-                    f"set orthoscopic, on; "
-                    f"load {self._protein_pdbqt}, protein; "
-                    f"load {output_pdbqt}, {ligand_name}; "
-                    f"set all_states, off; "
-                    f"frame {pymol_state}; "
-                    f"hide everything, {ligand_name}; "
-                    f"show sticks, {ligand_name}; "
-                    f"zoom"
-                )
-            ]
-            
-            print(f"Opening PyMOL GUI for RIGID docking result")
-            print(f"Ligand {ligand_index} (SMILES: {self._ligand_smiles[ligand_index]})")
-            print(f"Binding mode: {pose_index} (PyMOL state {pymol_state})")
-            print(f"Protein: {self._protein_pdbqt}")
-            print(f"Ligand output: {output_pdbqt}")
+            if flex_res_output is None or not pathlib.Path(flex_res_output).is_file():
+                kind = 'PyDock flexible' if pydock_flex else 'Flexible residue'
+                raise FileNotFoundError(f"{kind} pose file not found: {flex_res_output}")
+            if not pydock_flex:
+                with open(flex_res_output, 'r') as flex:
+                    if not any(line.startswith(('ATOM', 'HETATM')) for line in flex):
+                        raise ValueError(f"Flexible residue pose file contains no atoms: {flex_res_output}")
         
-        # Run PyMOL in GUI mode
+        # The viewer reads asynchronously. Snapshot inputs per window so another run
+        # can replace the originals without changing an already requested preview.
+        preview = pathlib.Path(tempfile.mkdtemp(prefix='bfee-pymol-'))
         try:
-            subprocess.run(pymol_cmd, check=True)
-            
-        except FileNotFoundError:
-            raise FileNotFoundError(
-                "PyMOL executable not found. Please ensure PyMOL is installed and in your PATH."
-            )
+            ligand = preview / 'bfee_ligand.pdbqt'
+            receptor = preview / 'bfee_receptor.pdbqt'
+            sides = preview / 'flex_residues.pdb'
+            shutil.copyfile(output_pdbqt, ligand)
+            if pydock_flex:
+                pose_text = flexible_pose.export_pydock_pose(
+                    self._docking_executable, flex_res_output, pose_index, receptor_path,
+                )
+                flexible_pose.write_pydock_preview(receptor_path, pose_text, receptor, sides)
+            elif use_flexible_mode:
+                self._extract_flex_residues_pose(flex_res_output, ligand_index, pose_index, preview).rename(sides)
+                generated = self._create_protein_without_flex_residues(preview, receptor_path, sides)
+                receptor = receptor.with_suffix(generated.suffix)
+                shutil.copyfile(generated, receptor)
+            else:
+                shutil.copyfile(receptor_path, receptor)
+
+            # PyMOL loads positional files by basename. Paths are data, never PML.
+            command = ['pymol', receptor.name, ligand.name]
+            display = ('set orthoscopic, on; set all_states, off; '
+                       f'frame {pymol_state}; hide everything, bfee_ligand; show sticks, bfee_ligand; ')
+            if use_flexible_mode:
+                command.append(sides.name)
+                display += 'show sticks, flex_residues; '
+            print(f"Opening {output_pdbqt.name} in PyMOL, state {pymol_state}")
+            return _launch_pymol([*command, '-d', display + 'zoom'], preview)
+        except BaseException:
+            shutil.rmtree(preview, ignore_errors=True)
+            raise

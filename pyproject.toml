@@ -7,14 +7,16 @@ name = "bfee-docking"
 dynamic = ["version"]
 description = "GUI workflow for BFEE-Docking"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [
   { name = "Haohao Fu", email = "fhh2626@gmail.com" }
 ]
 dependencies = [
+  "autocgenff>=20261123.1",
   "biotite",
   "biopython",
   "dimorphite-dl",
+  "joblib>=1.3",
   "MDAnalysis",
   "numba",
   "pdb2pqr",

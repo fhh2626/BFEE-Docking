@@ -29,6 +29,10 @@ class DrugFileParser:
         """
         self.input_files = input_data if isinstance(input_data, list) else [input_data]
         self.output_dir = pathlib.Path(output_dir).resolve()
+        # Preserve existing filenames for unambiguous batches. If stems collide,
+        # namespace every file, including names that already look numbered.
+        stems = [pathlib.Path(path).stem.casefold() for path in self.input_files]
+        self._number_inputs = len(set(stems)) != len(stems)
         
         # Store molecule data with source information
         # Each entry: {'mol': rdkit.Chem.Mol, 'file': str, 'file_index': int, 'mol_index': int}
@@ -157,31 +161,26 @@ class DrugFileParser:
             # Generate output filename
             output_name = f"{base_name}_mol{mol_idx}_prot{prot_idx}"
             output_pdbqt = output_dir / f"{output_name}.pdbqt"
-            
-            # Write PDB to a temporary file, then convert to PDBQT
-            with tempfile.NamedTemporaryFile(mode='w', suffix='.pdb', delete=False) as tmp_pdb:
-                tmp_pdb_path = tmp_pdb.name
-                rdkit.Chem.MolToPDBFile(mol, tmp_pdb_path)
-            
-            try:
-                # Convert PDB to PDBQT using obabel
-                subprocess.run(
-                    [obabel_path, tmp_pdb_path, "-O", str(output_pdbqt), "-xh"],
-                    check=True,
-                    capture_output=True,
-                    text=True
-                )
-                result['success'] = True
-                result['pdbqt_path'] = output_pdbqt
-            except subprocess.CalledProcessError as e:
-                result['error'] = f"obabel error: {e.stderr}"
-            except FileNotFoundError:
-                result['error'] = f"obabel not found at {obabel_path}"
-            finally:
-                # Clean up temporary PDB file
-                if os.path.exists(tmp_pdb_path):
-                    os.unlink(tmp_pdb_path)
-        
+            # Keep the bond orders, stereo and embedded coordinates that PDBQT cannot represent.
+            # Chemistry-aware backend scorers can use this sidecar without changing the explicit
+            # PDBQT torsion tree used for docking.
+            with tempfile.TemporaryDirectory(dir=output_dir) as tmp:
+                stage = pathlib.Path(tmp)
+                pdb = stage / 'input.pdb'
+                fresh = stage / output_pdbqt.name
+                sdf = fresh.with_suffix('.sdf')
+                rdkit.Chem.MolToMolFile(mol, str(sdf))
+                rdkit.Chem.MolToPDBFile(mol, str(pdb))
+                subprocess.run([obabel_path, str(pdb), '-O', str(fresh), '-xh'],
+                               check=True, capture_output=True, text=True)
+                if not fresh.is_file() or not fresh.stat().st_size:
+                    raise ValueError(f'Open Babel did not produce {output_pdbqt.name}')
+                sdf.replace(output_pdbqt.with_suffix('.sdf'))
+                fresh.replace(output_pdbqt)
+            result['success'] = True
+            result['pdbqt_path'] = output_pdbqt
+        except subprocess.CalledProcessError as e:
+            result['error'] = f"obabel error: {e.stderr}"
         except Exception as e:
             result['error'] = str(e)
         
@@ -258,6 +257,10 @@ class DrugFileParser:
         
         return mols
     
+    def _output_stem(self, mol_data: dict) -> str:
+        stem = pathlib.Path(mol_data['file']).stem
+        return f"{mol_data['file_index']:04d}_{stem}" if self._number_inputs else stem
+
     def _add_hydrogens(
         self, 
         ph: float, 
@@ -421,6 +424,9 @@ class DrugFileParser:
                 print(f"  Molecule {mol_data['mol_index']} from {os.path.basename(mol_data['file'])}: "
                       f"Generated {len(pdbqt_files)} PDBQT file(s)")
         
+        if not all_pdbqt_files:
+            reason = next((r['error'] for r in results if r.get('error')), 'Check input molecules and protonation states.')
+            raise RuntimeError(f'No ligand PDBQT files were generated. {reason}')
         print(f"\nTotal: Generated {len(all_pdbqt_files)} PDBQT file(s)")
         return all_pdbqt_files
 
@@ -448,8 +454,8 @@ class DrugFileParser:
                 print(f"  Skipping molecule {mol_index} from {os.path.basename(file_path)} (no protonated SMILES)")
                 continue
             
-            base_name = os.path.splitext(os.path.basename(file_path))[0]
-            
+            base_name = self._output_stem(mol_data)
+
             for prot_idx, smiles in enumerate(protonated_smiles):
                 task = {
                     'smiles': smiles,
@@ -497,9 +503,8 @@ class DrugFileParser:
         task_to_mol_map = {}
         
         for idx, mol_data in enumerate(self._molecules):
-            file_path = mol_data['file']
             mol_index = mol_data['mol_index']
-            base_name = os.path.splitext(os.path.basename(file_path))[0]
+            base_name = self._output_stem(mol_data)
             
             # For naive pipeline, we just use the mol object directly
             task = {
@@ -550,6 +555,7 @@ class DrugFileParser:
                 # Use estimated total (2x molecules) during add_hydrogens phase
                 progress_callback(current, total_molecules * 2, description)
         
+        self._processed_data.clear()
         self._add_hydrogens(ph, progress_callback=add_h_callback)
         
         # After add_hydrogens, calculate actual total protonation states

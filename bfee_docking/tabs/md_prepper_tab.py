@@ -1,12 +1,43 @@
+import hashlib
 import pathlib
 import traceback
 import shutil
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-    QGroupBox, QDoubleSpinBox, QComboBox, QApplication, QFileDialog, QInputDialog
+    QGroupBox, QDoubleSpinBox, QComboBox, QFileDialog, QInputDialog
 )
 
-from .. import md_prepper
+from .. import flexible_pose, md_prepper
+
+
+_PROTEIN_SOURCES = 'protein_final.sources'
+
+
+def _file_sha256(path):
+    with path.open('rb') as source:
+        return hashlib.file_digest(source, 'sha256').hexdigest()
+
+
+def _protein_source_fingerprint(export_dir):
+    receptor = _file_sha256(export_dir / 'rigid_protein.pdb')
+    try:
+        flex = _file_sha256(export_dir / 'flexible_residues.pdb')
+    except FileNotFoundError:
+        flex = '-'
+    return f'{receptor}\n{flex}\n'
+
+
+def _prepared_protein_fingerprint(pdb):
+    # Charges are not represented by the PDB, but determine psfgen patches.
+    return f'{_file_sha256(pdb)}\n{_file_sha256(pdb.with_suffix(".pqr"))}\n'
+
+
+def _export_ready(window, export_dir):
+    if (export_dir / flexible_pose.MD_EXPORT_INCOMPLETE).exists():
+        window._show_warning("Incomplete pose export", "Export the selected pose to MD Prepper again before continuing.")
+        return False
+    return True
+
 
 class MDPrepperTab(QWidget):
     def __init__(self, main_window):
@@ -40,8 +71,8 @@ class MDPrepperTab(QWidget):
         vmd_path_layout.addWidget(browse_vmd_btn)
         
         pdb_prep_layout.addLayout(vmd_path_layout)
-        
-        # Second row: pH and Process buttons
+
+        # pH and Process buttons
         process_layout = QHBoxLayout()
         
         process_layout.addWidget(QLabel("pH:"))
@@ -75,6 +106,7 @@ class MDPrepperTab(QWidget):
         str_file_layout.addWidget(QLabel("Ligand str File:"))
         
         self._ligand_str_edit = QLineEdit()
+        self._ligand_str_edit.setToolTip("Filled by Process Ligand. You can replace it with your own CHARMM .str or .top file.")
         str_file_layout.addWidget(self._ligand_str_edit)
         
         browse_str_btn = QPushButton("Browse")
@@ -229,6 +261,8 @@ class MDPrepperTab(QWidget):
             
         # Check source files existence in md_prepper subdirectory
         md_prepper_dir = output_dir / "md_prepper"
+        if not _export_ready(self.main_window, md_prepper_dir):
+            return
         rigid_protein_path = md_prepper_dir / "rigid_protein.pdb"
         ligand_pdb_path = md_prepper_dir / "ligand.pdb"
         
@@ -236,21 +270,10 @@ class MDPrepperTab(QWidget):
             self.main_window._show_warning("Error", f"Rigid protein file not found:\n{rigid_protein_path}\n\nPlease run 'Output MD Prepper Files' in Results tab first.")
             return
         
-        # Determine flexible residues path if applicable
-        flex_res_pdb_path = ""
-        docking_type = "rigid"
-        if self.main_window._docking_instance:
-            last_type = self.main_window._docking_instance.get_last_docking_type()
-            if last_type:
-                docking_type = last_type
-            
-        if docking_type == "flexible":
-            flex_res_path = md_prepper_dir / "flexible_residues.pdb"
-            if flex_res_path.exists():
-                flex_res_pdb_path = str(flex_res_path)
-                print(f"Using flexible residues from: {flex_res_path}")
-            else:
-                print(f"Warning: Flexible docking indicated but file not found: {flex_res_path}")
+        # Use the persisted export even after the GUI has started a different run.
+        # A rigid export removes any previous flexible_residues.pdb.
+        flex_res_path = md_prepper_dir / "flexible_residues.pdb"
+        flex_res_pdb_path = str(flex_res_path) if flex_res_path.is_file() else ""
         
         try:
             # Create MDPrepper instance
@@ -264,9 +287,14 @@ class MDPrepperTab(QWidget):
                 vmd_path=self.main_window._vmd_path
             )
             
-            # Run processing
+            fingerprint = _protein_source_fingerprint(md_prepper_dir)
+            sources = md_prepper_dir / 'fixed_files' / _PROTEIN_SOURCES
+            sources.parent.mkdir(parents=True, exist_ok=True)
+            # A failed prep must not validate a leftover or partially written protein.
+            sources.write_text('incomplete\n', encoding='ascii')
             final_pdb = prepper.process_protein()
-            
+            sources.write_text(fingerprint + _prepared_protein_fingerprint(pathlib.Path(final_pdb)), encoding='ascii')
+
             self.main_window._show_info("Success", f"Protein processed successfully!\nOutput: {final_pdb}")
             
         except Exception as e:
@@ -274,7 +302,7 @@ class MDPrepperTab(QWidget):
             traceback.print_exc()
 
     def _md_process_ligand(self):
-        """Process ligand using MDPrepper (generate MOL2)."""
+        """Process ligand and prefill the generated CHARMM stream path."""
         # Validate output directory
         if not self.main_window._output_directory and not self.main_window._output_dir_input.text():
             self.main_window._show_warning("Error", "Please select an output directory first.")
@@ -282,13 +310,10 @@ class MDPrepperTab(QWidget):
             
         output_dir = pathlib.Path(self.main_window._output_directory if self.main_window._output_directory else self.main_window._output_dir_input.text()).resolve()
         
-        # Validate VMD path
-        if not self.main_window._vmd_path:
-            self.main_window._show_warning("Error", "Please select VMD executable path.")
-            return
-            
-        # Check source files
+        # This step uses RDKit and AutoCGENFF, not VMD.
         md_prepper_dir = output_dir / "md_prepper"
+        if not _export_ready(self.main_window, md_prepper_dir):
+            return
         ligand_pdb_path = md_prepper_dir / "ligand.pdb"
         ligand_smi_path = md_prepper_dir / "ligand.smi"
         
@@ -318,25 +343,24 @@ class MDPrepperTab(QWidget):
                 ligand_smiles=smiles,
                 ph=self._md_ph_spinbox.value(),
                 output_dir=str(output_dir),
-                vmd_path=self.main_window._vmd_path
+                vmd_path=None,
             )
             
-            # Run processing
-            mol2_path = prepper.process_ligand()
-            
-            self.main_window._show_info("Success", f"Ligand processed successfully!\nOutput: {mol2_path}")
+            str_path = prepper.process_ligand()
+            self._ligand_str_edit.setText(str_path)
+            self.main_window._show_info("Success", f"Ligand processed successfully!\nCHARMM stream: {str_path}")
             
         except Exception as e:
             self.main_window._show_error("Error", f"Error processing ligand:\n{str(e)}")
             traceback.print_exc()
 
     def _browse_ligand_str_file(self):
-        """Browse for Ligand STR file."""
+        """Browse for a manually supplied CHARMM ligand topology or stream."""
         file_path, _ = QFileDialog.getOpenFileName(
             self,
-            "Select Ligand STR File",
+            "Select CHARMM Ligand Topology or Stream",
             self.main_window._last_dir,
-            "Stream Files (*.str);;All Files (*.*)"
+            "CHARMM Ligand Files (*.str *.top);;All Files (*.*)"
         )
         
         if file_path:
@@ -357,6 +381,8 @@ class MDPrepperTab(QWidget):
         
         # 1. Define paths
         md_prepper_dir = output_dir / "md_prepper"
+        if not _export_ready(self.main_window, md_prepper_dir):
+            return
         fixed_files_dir = md_prepper_dir / "fixed_files"
         temp_files_dir = md_prepper_dir / "temp_files"
         md_files_dir = md_prepper_dir / "md_files"
@@ -378,8 +404,46 @@ class MDPrepperTab(QWidget):
              self.main_window._show_warning("Error", f"Ligand PDB not found at:\n{ligand_pdb_path}\nPlease run 'Process Ligand' first.")
              return
 
+        sources = fixed_files_dir / _PROTEIN_SOURCES
+        charge_file = None
+        try:
+            saved_fingerprint = sources.read_text(encoding='ascii')
+        except FileNotFoundError:
+            # Previously prepared or externally supplied proteins have no source record.
+            pass
+        except (OSError, UnicodeError) as exc:
+            self.main_window._show_warning('Error', f'Cannot read the protein source record: {exc}\nRun Process Protein again.')
+            return
+        else:
+            try:
+                current_fingerprint = _protein_source_fingerprint(md_prepper_dir) + _prepared_protein_fingerprint(protein_pdb_path)
+                sources_match = saved_fingerprint == current_fingerprint
+                charge_file = protein_pdb_path.with_suffix('.pqr')
+            except OSError:
+                sources_match = False
+            if not sources_match:
+                self.main_window._show_warning(
+                    'Error', 'Protein inputs, prepared coordinates or charges are missing, outdated or incomplete. '
+                    'Run Process Protein again before building the system.',
+                )
+                return
+
+        # The export and prepared pose can share a directory across many runs.
+        exported_pose = md_prepper_dir / "ligand.pdb"
+        exported_smiles = md_prepper_dir / "ligand.smi"
+        prepared_smiles = fixed_files_dir / "ligand_input.smi"
+        if ((exported_pose.is_file() and exported_pose.read_bytes() != ligand_pdb_path.read_bytes())
+                or (exported_smiles.is_file() and (not prepared_smiles.is_file()
+                    or exported_smiles.read_text(encoding="utf-8").strip()
+                    != prepared_smiles.read_text(encoding="utf-8").strip()))):
+            self.main_window._show_warning("Error", "The exported ligand has changed. Run Process Ligand again before building the system.")
+            return
+
         # 2. Get parameters from GUI
         ligand_str_path = self._ligand_str_edit.text().strip()
+        if not ligand_str_path:
+            self.main_window._show_warning("Error", "Select a CHARMM ligand .str or .top file first, or run Process Ligand to generate one.")
+            return
         padding = self._water_edge_spin.value()
         salt_type = self._ion_type_combo.currentText()
         salt_concentration = self._ion_concentration_spin.value()
@@ -401,11 +465,8 @@ class MDPrepperTab(QWidget):
                 vmd_path=self.main_window._vmd_path
             )
 
-            # 4. Call generate_system_psf
-            self.main_window._show_info("Processing", "Generating System PSF... This may take a moment.")
-            # Force UI update?
-            QApplication.processEvents()
-
+            if charge_file is not None:
+                prepper.analyze_protonation_states(str(charge_file))
             ionized_psf, ionized_pdb = prepper.generate_system_psf(
                 protein_pdb_path=str(protein_pdb_path),
                 ligand_pdb_path=str(ligand_pdb_path),
@@ -414,36 +475,10 @@ class MDPrepperTab(QWidget):
                 salt_type=salt_type,
                 salt_concentration=salt_concentration,
                 temp_output_path=str(temp_files_dir),
-                output_path=str(md_files_dir)
+                output_path=str(md_files_dir),
             )
 
-            # 5. Copy extra files
-            third_party_dir = md_prepper.third_party_tools.get_third_party_dir()
-            force_field_dir = third_party_dir / "force_field"
-            
-            files_to_copy = [
-                "par_all36m_prot.prm",
-                "par_all36_cgenff.prm",
-                "toppar_water_ions.str"
-            ]
-            
-            for file_name in files_to_copy:
-                src = force_field_dir / file_name
-                dst = md_files_dir / file_name
-                if src.exists():
-                    shutil.copy(src, dst)
-                    print(f"Copied {file_name} to {md_files_dir}")
-                else:
-                    print(f"Warning: Force field file not found: {src}")
-
-            # Copy ligand.str if it exists in temp_files
-            ligand_str_src = (temp_files_dir / "ligand.str").resolve()
-            if ligand_str_src.exists():
-                target_str = (md_files_dir / "ligand.str").resolve()
-                shutil.copy(ligand_str_src, target_str)
-                print(f"Copied ligand.str to {md_files_dir}")
-
-            # 6. Success message
+            # The backend publishes the new system and matching force-field files together.
             self.main_window._show_info("Success", 
                 f"System PSF generated successfully!\n\n"
                 f"Output Files located in:\n{md_files_dir}\n"
