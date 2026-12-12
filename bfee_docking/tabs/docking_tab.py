@@ -182,6 +182,8 @@ class DockingTab(QWidget):
         for engine in docking.DOCKING_ENGINES:
             label = "BFEE-Docking-Backend" if engine == docking.DEFAULT_ENGINE else engine
             self._engine_combo.addItem(label, engine)
+        initial_engine = docking.DEFAULT_ENGINE if self._has_backend else 'smina'
+        self._engine_combo.setCurrentIndex(self._engine_combo.findData(initial_engine))
         self._engine_combo.currentIndexChanged.connect(self._on_engine_changed)
         row2_layout.addWidget(self._engine_combo)
         
@@ -576,6 +578,15 @@ class DockingTab(QWidget):
             if effective != wanted:
                 note += (' ' if note else '') + f'Using {global_combo.currentText()} because the selected optimizer is incompatible.'
         else:
+            if ready:
+                # Other engines manage optimization internally. Keep the user's PyDock preferences.
+                with QSignalBlocker(global_combo), QSignalBlocker(local_combo):
+                    global_combo.setCurrentIndex(-1)
+                    local_combo.setCurrentIndex(-1)
+            elif global_combo.currentIndex() < 0:
+                # Show the requested optimizer while its capabilities are being checked.
+                with QSignalBlocker(global_combo):
+                    global_combo.setCurrentIndex(global_combo.findData(self._preferred_global))
             global_combo.setEnabled(allow_global)
             local_combo.setEnabled(False)
         self._gradient_note.setText(note)

@@ -63,7 +63,7 @@ pip install bfee-docking
 
 ### Local PyDock Torch backend
 
-On the `new-backend` development branch, **BFEE-Docking-Backend** is the default engine. Install the local backend checkout into the same Python environment as the GUI. If both projects are in sibling directories, run this from the BFEE-Docking directory:
+At startup, the GUI selects **BFEE-Docking-Backend** if it detects both `pydock` and `torch` in its Python environment. Otherwise it selects **smina** with Vina scoring, exhaustiveness 32 and the backend-only controls disabled. You can still select **BFEE-Docking-Backend** manually for server jobs. To use it locally, install the backend checkout into the same Python environment as the GUI and restart the GUI. If both projects are in sibling directories, run this from the BFEE-Docking directory:
 
 ```bash
 python -m pip install -e ../BFEE-Docking-Backend

@@ -161,6 +161,66 @@ class PyDockBackendTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     read_index(self.root)
 
+    def test_gui_defaults_to_smina_without_local_backend(self):
+        for missing in ('pydock', 'torch'):
+            with (self.subTest(missing=missing),
+                  patch.object(importlib.util, 'find_spec', side_effect=lambda name: None if name == missing else object())):
+                tab = DockingTab(SimpleNamespace(_docking_worker=None))
+                self.addCleanup(self.destroy_probe_tab, tab)
+                self.assertEqual(tab._engine_combo.currentData(), 'smina')
+                self.assertEqual(tab._scoring_combo.currentText(), 'vina')
+                self.assertEqual([tab._scoring_combo.itemText(i) for i in range(tab._scoring_combo.count())],
+                                 ['vina', 'vinardo'])
+                self.assertTrue(tab._scoring_combo.isEnabled())
+                self.assertEqual(tab._exhaustiveness_input.text(), '32')
+                self.assertTrue(tab._exhaustiveness_input.isEnabled())
+                self.assertTrue(tab._start_docking_btn.isEnabled())
+                self.assertFalse(tab._generate_server_inputs_btn.isEnabled())
+                self.assertFalse(tab._load_results_btn.isEnabled())
+                self.assertFalse(tab._backend_options.isEnabled())
+                for combo in (tab._global_optimizer_combo, tab._local_optimizer_combo):
+                    self.assertEqual(combo.currentIndex(), -1)
+                for field in (tab._search_steps_input, tab._sub_swarms_input):
+                    self.assertEqual(field.text(), '')
+                for widget in (tab._global_optimizer_combo, tab._local_optimizer_combo, tab._search_steps_input,
+                               tab._sub_swarms_input, tab._device_combo, tab._rescoring_check, tab._rescoring_combo):
+                    self.assertFalse(widget.isEnabled())
+
+    def test_gui_defaults_to_pydock_with_local_backend(self):
+        with (patch.object(importlib.util, 'find_spec', return_value=object()),
+              patch.object(docking_module, '_backend_catalog', docking_module._BACKEND_FALLBACKS),
+              patch('bfee_docking.tabs.docking_tab._OPTIMIZER_PROBE_SCRIPT',
+                    'print(\'{"requires_local_optimizer": false, "default_niches": 16, '
+                    '"supported_search_parameters": ["exhaustiveness", "search_steps", "niches"]}\')')):
+            tab = DockingTab(SimpleNamespace(_docking_worker=None))
+            self.addCleanup(self.destroy_probe_tab, tab)
+            self.wait_for_probes(tab)
+        self.assertEqual(tab._engine_combo.currentData(), 'pydock')
+        self.assertEqual(tab._scoring_combo.currentText(), 'vina')
+        self.assertTrue(tab._backend_options.isEnabled())
+        self.assertEqual(tab._global_optimizer_combo.currentData(), 'pso')
+        self.assertEqual(tab._local_optimizer_combo.currentData(), 'bfgs')
+        self.assertEqual(tab._device_combo.currentData(), 'cpu')
+        self.assertEqual([field.text() for _, _, field in tab._search_fields()], ['640', '3000', '16'])
+
+    def test_return_to_backend_keeps_optimizer_visible_during_failed_check(self):
+        with (patch.object(importlib.util, 'find_spec', return_value=object()),
+              patch.object(docking_module, '_backend_catalog', docking_module._BACKEND_FALLBACKS),
+              patch('bfee_docking.tabs.docking_tab._OPTIMIZER_PROBE_SCRIPT', 'print(\'"unavailable"\')')):
+            tab = DockingTab(SimpleNamespace(_docking_worker=None))
+            self.addCleanup(self.destroy_probe_tab, tab)
+            tab._global_optimizer_combo.setCurrentText('Monte Carlo')
+            tab._engine_combo.setCurrentText('smina')
+            self.assertEqual(tab._global_optimizer_combo.currentIndex(), -1)
+            tab._engine_combo.setCurrentIndex(tab._engine_combo.findData(DEFAULT_ENGINE))
+            self.assertEqual(tab._global_optimizer_combo.currentData(), 'monte_carlo')
+            self.assertFalse(tab._start_docking_btn.isEnabled())
+            self.wait_for_probes(tab)
+            self.assertIn('unavailable', tab._gradient_note.text())
+            self.assertEqual(tab._global_optimizer_combo.currentData(), 'monte_carlo')
+            self.assertTrue(tab._global_optimizer_combo.isEnabled())
+            self.assertFalse(tab._start_docking_btn.isEnabled())
+
     def test_server_generation_without_local_torch(self):
         window = SimpleNamespace(_output_directory=self.output, _protein_parser=Mock(), _docking_worker=None,
                                  _ligand_pdbqt_files=[self.ligand], _ligand_smiles_list=['C'],
@@ -172,6 +232,8 @@ class PyDockBackendTests(unittest.TestCase):
                     side_effect=lambda name: Mock() if name == 'pydock' else None)):
             tab = DockingTab(window)
             self.addCleanup(self.destroy_probe_tab, tab)
+            self.assertEqual(tab._engine_combo.currentData(), 'smina')
+            tab._engine_combo.setCurrentIndex(tab._engine_combo.findData(DEFAULT_ENGINE))
             self.assertTrue(tab._generate_server_inputs_btn.isEnabled())
             tab._generate_server_inputs_btn.click()
         window._show_error.assert_not_called()
@@ -468,6 +530,7 @@ class PyDockBackendTests(unittest.TestCase):
     def test_optional_backend_rescoring_controls(self):
         tab = DockingTab(SimpleNamespace(_docking_worker=None))
         self.addCleanup(self.destroy_probe_tab, tab)
+        tab._engine_combo.setCurrentIndex(tab._engine_combo.findData(DEFAULT_ENGINE))
         tab._scoring_combo.setCurrentText('vina')
         tab._rescoring_check.setChecked(False)
         self.assertFalse(tab._rescoring_combo.isEnabled())
@@ -668,6 +731,7 @@ class NichesOnly(DefaultsOnly):
                 ('vina', *scorers) if engine == DEFAULT_ENGINE else get_options(engine))):
             tab = DockingTab(SimpleNamespace(_docking_worker=None))
             self.addCleanup(self.destroy_probe_tab, tab)
+            tab._engine_combo.setCurrentIndex(tab._engine_combo.findData(DEFAULT_ENGINE))
             self.wait_for_registry()
             self.wait_for_probes(tab)
         return tab
@@ -1120,6 +1184,7 @@ class NichesOnly(DefaultsOnly):
               patch.object(importlib.util, 'find_spec', return_value=None)):
             tab = DockingTab(SimpleNamespace(_docking_worker=None))
             self.addCleanup(self.destroy_probe_tab, tab)
+            tab._engine_combo.setCurrentIndex(tab._engine_combo.findData(DEFAULT_ENGINE))
             for combo, kwarg in ((tab._scoring_combo, 'scoring'),
                                  (tab._rescoring_combo, 'rescoring'),
                                  (tab._local_optimizer_combo, 'local_optimizer'),
