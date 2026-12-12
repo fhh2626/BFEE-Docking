@@ -2,9 +2,6 @@ name: Build and publish to TestPyPI
 
 on:
   workflow_dispatch:
-  push:
-    tags:
-      - "v*"
 
 permissions:
   contents: read
