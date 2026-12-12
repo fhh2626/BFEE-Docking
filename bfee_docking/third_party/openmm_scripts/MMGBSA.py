@@ -131,6 +131,20 @@ def calculate_potential_energy(simulation, positions_nm):
 # Main Execution
 # ==============================================================================
 
+def analysis_frames(n_frames):
+    if not 0 <= START_FRAME < n_frames:
+        raise ValueError(f'START_FRAME={START_FRAME} is outside the trajectory ({n_frames} frames).')
+    if STRIDE <= 0:
+        raise ValueError('STRIDE must be positive.')
+    return range(START_FRAME, n_frames, STRIDE)
+
+
+def results_table(results):
+    if not results:
+        raise ValueError('No valid frames remain after filtering. Check the trajectory and frame warnings.')
+    return pd.DataFrame(results)
+
+
 def main():
     # 1. Load the Trajectory with MDAnalysis
     if not os.path.exists(PSF_FILE) or not os.path.exists(DCD_FILE):
@@ -139,6 +153,7 @@ def main():
 
     print(f"Loading Universe: {PSF_FILE} | {DCD_FILE}")
     u = mda.Universe(PSF_FILE, DCD_FILE)
+    frames_to_process = analysis_frames(len(u.trajectory))
     
     # ---------------------------------------------------------
     # PBC Handling: Unwrap and Center
@@ -288,7 +303,6 @@ def main():
 
 
         results = []
-        frames_to_process = list(range(START_FRAME, n_frames, STRIDE))
         print(f"\nStarting MM-GBSA energy calculation on {len(frames_to_process)} frames (Start={START_FRAME}, Stride={STRIDE})...")
 
         for i, frame_idx in enumerate(frames_to_process):
@@ -347,7 +361,7 @@ def main():
                 print(f"Frame {frame_idx} ({i+1}/{len(frames_to_process)}): ΔG_MMGBSA = {delta_G_mmgbsa:.4f} kcal/mol")
 
         # 7. Calculate Mean MM-GBSA Binding Energy
-        df = pd.DataFrame(results)
+        df = results_table(results)
         mean_delta_G_mmgbsa = df['Delta_G_MMGBSA'].mean()
         std_delta_G_mmgbsa = df['Delta_G_MMGBSA'].std()
 

@@ -1284,13 +1284,20 @@ class NichesOnly(DefaultsOnly):
             self.assertNotIn('--search_steps', cmd)
             self.assertNotIn('-m', cmd)
             self.assertEqual(cmd[cmd.index('--flexres') + 1], 'A:82')
-            self.assertEqual(Path(cmd[cmd.index('--out_flex') + 1]), self.output / 'ligand_out_flex_res.pdbqt')
+            run = Path(cmd[cmd.index('--receptor') + 1]).parent
+            self.assertEqual(run.parent, self.output)
+            self.assertEqual(Path(cmd[cmd.index('--out_flex') + 1]), run / 'ligand-0001' / 'ligand_out_flex_res.pdbqt')
+            Path(cmd[cmd.index('--out_flex') + 1]).write_text(pose_model(1, -1.25, self.atom), encoding='ascii')
             Path(cmd[cmd.index('--out') + 1]).write_text(pose_model(1, -1.25, self.atom), encoding='ascii')
             return subprocess.CompletedProcess(cmd, 0, '', '')
 
         with patch('bfee_docking.docking.subprocess.run', side_effect=fake_smina):
             result, = docking.run_docking()
         self.assertTrue(result['success'])
+        original = self.receptor.read_bytes()
+        self.receptor.write_bytes(b'new protein')
+        files = docking.output_MD_prepper_files(0, 0, self.root / 'export')
+        self.assertEqual(files['rigid_protein'].read_bytes(), original)
 
     def test_success_without_pose_or_mismatched_flex_does_not_reuse_old_results(self):
         self.output.mkdir()

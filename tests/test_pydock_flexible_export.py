@@ -213,6 +213,8 @@ class PyDockFlexibleExportTests(unittest.TestCase):
         final_pdb = fixed / 'protein_final.pdb'
         final_pdb.write_bytes(b'externally prepared protein')
         with self._fake_reader_env(), patch('bfee_docking.tabs.md_prepper_tab.md_prepper.MDPrepper') as cls:
+            final_pqr = final_pdb.with_suffix('.pqr')
+            final_pqr.write_bytes(b'prepared charges')
             cls.return_value.process_protein.return_value = str(final_pdb)
             cls.return_value.generate_system_psf.return_value = ('system.psf', 'system.pdb')
             (fixed / 'ligand.pdb').write_bytes(b'externally prepared ligand')
@@ -243,7 +245,13 @@ class PyDockFlexibleExportTests(unittest.TestCase):
                     docking.output_MD_prepper_files(0, pose, self.export_dir)
                     MDPrepperTab._generate_charmm_psf(tab)
                     cls.return_value.generate_system_psf.assert_called_once()
+                    cls.return_value.analyze_protonation_states.assert_called_with(str(final_pqr))
 
+            final_pqr.write_bytes(b'other charges')
+            cls.return_value.generate_system_psf.reset_mock()
+            MDPrepperTab._generate_charmm_psf(tab)
+            cls.return_value.generate_system_psf.assert_not_called()
+            final_pqr.write_bytes(b'prepared charges')
             final_pdb.write_bytes(b'prepared protein restored from another pose')
             cls.return_value.generate_system_psf.reset_mock()
             MDPrepperTab._generate_charmm_psf(tab)

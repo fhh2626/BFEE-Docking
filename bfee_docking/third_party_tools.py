@@ -15,6 +15,7 @@ It also includes a wrapper for pdb2pqr with monkey patches for:
 """
 
 # ========== Standard Library Imports ==========
+import logging
 import os
 import pathlib
 import shutil
@@ -617,6 +618,9 @@ def run_pdb2pqr(
     
     # Save original sys.argv and restore after execution
     original_argv = sys.argv
+    root_logger = logging.getLogger()
+    existing_handlers = tuple(root_logger.handlers)
+    log_path = pathlib.Path(output_pqr).resolve().with_suffix('.log')
     try:
         sys.argv = argv
         _get_pdb2pqr_main_callable()()
@@ -628,6 +632,13 @@ def run_pdb2pqr(
         raise PDB2PQRError(f"pdb2pqr failed: {e}") from e
     finally:
         sys.argv = original_argv
+        # PDB2PQR leaves its CLI log open, preventing removal of the temporary
+        # output directory on Windows. Leave application-owned handlers alone.
+        for handler in tuple(root_logger.handlers):
+            if (handler not in existing_handlers and isinstance(handler, logging.FileHandler)
+                    and pathlib.Path(handler.baseFilename).resolve() == log_path):
+                root_logger.removeHandler(handler)
+                handler.close()
 
 
 def run_vmd(

@@ -20,6 +20,7 @@ from bfee_docking.pdb_parser import PDBParser
 from bfee_docking.pydock_server import _match_ligands, digest
 from bfee_docking.tabs.docking_tab import DockingTab
 from bfee_docking.tabs.protein_tab import ProteinTab
+from bfee_docking.tabs.ligand_tab import LigandTab
 from bfee_docking.tabs.results_tab import ResultsTab
 
 
@@ -81,6 +82,22 @@ class ResultsTabTests(unittest.TestCase):
         while self.docking_tab._gradient_probes and time.monotonic() < deadline:
             QTest.qWait(20)
         self.assertTrue(self.docking_tab._scorer_ready, self.docking_tab._gradient_note.text())
+
+    def test_changed_inputs_cannot_reuse_previous_preparation(self):
+        self.window._ligand_files = ['old.smi']
+        ligands = LigandTab(self.window)
+        self.addCleanup(ligands.close)
+        with patch.object(QFileDialog, 'getOpenFileNames', return_value=(['new.sdf'], '')):
+            ligands._browse_ligand_files()
+        self.assertEqual(self.window._ligand_pdbqt_files, [])
+        self.assertEqual(self.window._ligand_smiles_list, [])
+        self.protein._pdb_id_input.setText('2ABC')
+        self.assertIsNone(self.window._protein_parser)
+        self.protein._radio_from_file.setChecked(True)
+        self.window._protein_parser = Mock()
+        with patch.object(QFileDialog, 'getOpenFileName', return_value=('new.pdb', '')):
+            self.protein._browse_protein_file()
+        self.assertIsNone(self.window._protein_parser)
 
     def test_sort_keeps_molecule_id(self):
         self.results._sort_results_btn.click()
@@ -271,6 +288,23 @@ class ResultsTabTests(unittest.TestCase):
                     self.assertEqual(generate.call_count, 2)
                     self.assertIs(self.window._docking_instance, self.docking)
                     self.assertEqual(self.results._pose_combo.currentData(), 0)
+
+    def test_import_legacy_results_without_next_search_box(self):
+        parser = self.window._protein_parser
+        parser.get_generated_docking_range.return_value = None
+        for path in [parser.get_generated_pdbqt_path(), *self.window._ligand_pdbqt_files]:
+            path.write_text('input')
+        (self.output / 'index.csv').write_text('Filename,OriginalPath,SMILES\njob.pdbqt,ligand.pdbqt,CC\n')
+        (self.output / 'job_log.txt').write_text('job.pdbqt -7.5\n')
+        (self.output / 'job_out.pdbqt').write_text('ATOM      1  C   LIG A   1       1.000   2.000   3.000\n')
+        self.docking_tab._engine_combo.setCurrentText('DSDP')
+        with patch.object(QFileDialog, 'getExistingDirectory', return_value=str(self.output)):
+            self.docking_tab.load_results()
+        self.window._show_error.assert_not_called()
+        imported = self.window._docking_instance
+        self.assertEqual(imported.get_affinity_values(), [[-7.5], []])
+        with self.assertRaisesRegex(ValueError, 'docking range'):
+            imported.generate_dsdp_job_package()
 
     def test_import_keeps_previous_results_until_a_real_pose_is_available(self):
         index = self.output / 'index.csv'

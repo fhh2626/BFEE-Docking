@@ -859,7 +859,9 @@ class DockingTab(QWidget):
         successful_docks = len([r for r in results if r.get('success', False)])
         failed_docks = [r for r in results if not r.get('success', False)]
         if result_dir is None:
-            result_dir = pathlib.Path(self.main_window._output_directory) / 'result'
+            # Every local ligand references the same per-run receptor snapshot.
+            # The editable output field may already refer to a different task.
+            result_dir = pathlib.Path(results[0]['receptor']).parent
 
         if failed_docks:
             failure_lines = []
@@ -942,14 +944,18 @@ class DockingTab(QWidget):
             if engine not in _SERVER_CAPABLE:
                 raise ValueError(f'Unknown server engine: {engine!r}.')
             parser = self.main_window._protein_parser
+            receptor = parser.get_generated_pdbqt_path()
+            if not receptor:
+                self.main_window._show_warning('Error', 'Process the protein before importing results.')
+                return
             candidate = docking.Docking(
-                protein_pdbqt=parser.get_generated_pdbqt_path(),
+                protein_pdbqt=receptor,
                 ligand_pdbqts=self.main_window._ligand_pdbqt_files,
                 ligand_smiles=self.main_window._ligand_smiles_list,
-                docking_range=config['docking_range'] if is_backend else parser.get_generated_docking_range(),
+                docking_range=config['docking_range'] if is_backend else None,
                 scoring=config.get('scoring', 'vina'), output_dir=result_dir, engine=engine,
                 flexible_residues=config.get('flexible_residues', ''), cnn_scoring=config.get('cnn_scoring', 'rescore'),
-                server_job=is_backend,
+                server_job=True,
             )
             results = (candidate.load_pydock_results(root) if is_backend else candidate.load_dsdp_results(root))
             if not any(candidate.get_affinity_values()):

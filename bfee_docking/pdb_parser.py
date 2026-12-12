@@ -116,6 +116,8 @@ class PDBParser:
             raise FileNotFoundError(f"Input PDB not found: {self._input_pdb}")
         self._output_pdb.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(self._input_pdb, self._output_pdb)
+        self._generated_pdbqt_file = None
+        self.clear_docking_range()
 
     def _run_pdb_tool(
         self,
@@ -252,7 +254,7 @@ class PDBParser:
             "remove HETATM records from PDB"
         )
 
-    def _save_ligands_to_mol2(self, output_path: pathlib.Path) -> None:
+    def _save_ligands_to_mol2(self, output_path: pathlib.Path) -> pathlib.Path | None:
         """
         Extract non-metal and non-water HETATM from output PDB and save as mol2.
         
@@ -316,22 +318,18 @@ class PDBParser:
         ligands.write(str(temp_pdb))
         
         try:
-            # obabel -ipdb temp.pdb -omol2 -O output_path
-            cmd = [
-                str(self._obabel_executable),
-                str(temp_pdb),
-                "-O", str(output_path)
-            ]
-            subprocess.run(cmd, check=True, capture_output=True, text=True)
-            
-            # Post-process MOL2 to fix unsupported bond types for pdb2pqr
-            # pdb2pqr doesn't support: am (amide), ar (aromatic), etc.
-            # Replace them with standard bond type "1" (single bond)
-            self._fix_mol2_bond_types(output_path)
-            
+            with tempfile.TemporaryDirectory(dir=output_path.parent) as tmp:
+                fresh = pathlib.Path(tmp) / output_path.name
+                cmd = [str(self._obabel_executable), str(temp_pdb), '-O', str(fresh)]
+                subprocess.run(cmd, check=True, capture_output=True, text=True)
+                if not fresh.is_file() or not fresh.stat().st_size:
+                    raise RuntimeError('Open Babel produced no ligand MOL2 file.')
+                self._fix_mol2_bond_types(fresh)
+                fresh.replace(output_path)
             print(f"✓ Saved {ligands.n_atoms} ligand atoms to {output_path}")
+            return output_path
         except subprocess.CalledProcessError as e:
-            print(f"Error converting ligands to mol2: {e.stderr.strip()}")
+            raise RuntimeError(f'Error converting ligands to mol2: {e.stderr}') from e
         finally:
             if temp_pdb.exists():
                 temp_pdb.unlink()
@@ -429,6 +427,10 @@ class PDBParser:
             [],
             "add chain identifiers to PDB"
         )
+        # The manual action can also run after receptor preparation.
+        if self._generated_pdbqt_file is not None:
+            self._generated_pdbqt_file = None
+            self._convert_to_pdbqt()
 
     def has_chain_identifiers(self) -> bool:
         """
@@ -563,12 +565,16 @@ class PDBParser:
         """Raise a useful error if Open Babel produced a typeless atom."""
         lines = pdbqt_path.read_text(encoding="utf-8").splitlines()
         invalid = []
+        has_atoms = False
         for line_number, line in enumerate(lines, start=1):
             if line.startswith(("ATOM  ", "HETATM")):
+                has_atoms = True
                 atom_type = line[77:79].strip() if len(line) >= 79 else ""
                 if not atom_type:
                     invalid.append(line_number)
 
+        if not has_atoms:
+            raise RuntimeError(f'No atoms in Open Babel output: {pdbqt_path.name}.')
         if invalid:
             preview = ", ".join(str(number) for number in invalid[:5])
             suffix = "..." if len(invalid) > 5 else ""
@@ -675,14 +681,12 @@ class PDBParser:
 
         temp_pqr = self._output_pdb.with_suffix(".pqr")
 
-        # pdb2pqr --with-ph=7.0 --ff=AMBER out.pdb out.pqr
-        # Use third_party_tools.run_pdb2pqr which has the propka monkey patch applied
-        
-        
-        try:
+        # Never accept an old file if the tool exits without producing output.
+        with tempfile.TemporaryDirectory(dir=temp_pqr.parent) as tmp:
+            fresh = pathlib.Path(tmp) / temp_pqr.name
             third_party_tools.run_pdb2pqr(
                 input_pdb=str(self._output_pdb),
-                output_pqr=str(temp_pqr),
+                output_pqr=str(fresh),
                 ph=ph,
                 ff="CHARMM_WITH_ION",
                 titration_state_method="propka",
@@ -690,19 +694,18 @@ class PDBParser:
                 ligand_mol2=str(ligand_mol2) if ligand_mol2 else None
             )
 
-            # Use BioPython to convert PQR to PDB
-            if temp_pqr.exists():
-                parser = Bio.PDB.PDBParser(QUIET=True)
-                structure = parser.get_structure("temp", str(temp_pqr))
-                io = Bio.PDB.PDBIO()
-                io.set_structure(structure)
-                io.save(str(self._output_pdb))
-                normalized = self._normalize_metal_element_fields(self._output_pdb)
-                if normalized:
-                    print(f"✓ Normalized {normalized} preserved metal element field(s)")
-        except RuntimeError as e:
-            print(f"Error running pdb2pqr: {e}")
-            raise
+            if not fresh.is_file() or not fresh.stat().st_size:
+                raise third_party_tools.PDB2PQRError(f'PDB2PQR did not generate {temp_pqr.name}.')
+            structure = Bio.PDB.PDBParser(QUIET=True).get_structure('temp', str(fresh))
+            if next(structure.get_atoms(), None) is None:
+                raise third_party_tools.PDB2PQRError(f'No atoms in {temp_pqr.name}.')
+            io = Bio.PDB.PDBIO()
+            io.set_structure(structure)
+            io.save(str(self._output_pdb))
+            fresh.replace(temp_pqr)
+        normalized = self._normalize_metal_element_fields(self._output_pdb)
+        if normalized:
+            print(f"✓ Normalized {normalized} preserved metal element field(s)")
 
 
     def _convert_to_pdbqt(self) -> None:
@@ -727,31 +730,19 @@ class PDBParser:
 
         output_pdbqt = self._output_pdb.with_suffix(".pdbqt")
 
-        # Use Open Babel to convert PDB to PDBQT format (with absolute path)
-        # -xr: Treat as rigid receptor (no ROOT/BRANCH/TORSDOF tags)
-        # This preserves existing hydrogens from pdb2pqr without modification
-        cmd = [
-            str(self._obabel_executable),
-            str(self._output_pdb),
-            "-O", str(output_pdbqt),
-            "-xr"  # Rigid receptor flag - critical for Vina compatibility
-        ]
-        
-        try:
+        self._generated_pdbqt_file = None
+        self._pdbqt_generic_metal_warnings = []
+        with tempfile.TemporaryDirectory(dir=output_pdbqt.parent) as tmp:
+            fresh = pathlib.Path(tmp) / output_pdbqt.name
+            # -xr keeps this a rigid receptor without ROOT/BRANCH records.
+            cmd = [str(self._obabel_executable), str(self._output_pdb), '-O', str(fresh), '-xr']
             subprocess.run(cmd, check=True, capture_output=True, text=True)
-        except subprocess.CalledProcessError as e:
-            print(f"Error running obabel: {e}")
-            print(f"STDERR:\n{e.stderr}")
-            raise
-
-        if not output_pdbqt.exists() or output_pdbqt.stat().st_size == 0:
-            raise RuntimeError(
-                f"Open Babel produced an empty PDBQT file: {output_pdbqt}"
-            )
-        self._validate_pdbqt_atom_types(output_pdbqt)
-        self._pdbqt_generic_metal_warnings = (
-            self._remap_unsupported_smina_metal_types(output_pdbqt)
-        )
+            if not fresh.is_file() or not fresh.stat().st_size:
+                raise RuntimeError(f'Open Babel did not generate {output_pdbqt.name}.')
+            self._validate_pdbqt_atom_types(fresh)
+            warnings = self._remap_unsupported_smina_metal_types(fresh)
+            fresh.replace(output_pdbqt)
+            self._pdbqt_generic_metal_warnings = warnings
         if self._pdbqt_generic_metal_warnings:
             print(
                 "Warning: remapped "
@@ -825,7 +816,7 @@ class PDBParser:
         
         # Save non-metal and non-water HETATM to a mol2 if requested
         if ligand_mol2:
-            self._save_ligands_to_mol2(pathlib.Path(ligand_mol2))
+            ligand_mol2 = self._save_ligands_to_mol2(pathlib.Path(ligand_mol2))
         
         self._remove_hetatm()
         print("✓ Removed HETATM records")
@@ -865,6 +856,8 @@ class PDBParser:
         self._remove_useless_lines()
         print("✓ Removed useless lines")
         
+        if not self.has_chain_identifiers():
+            self.add_chain_identifiers()
         self._convert_to_pdbqt()
         print("✓ Converted to PDBQT format")
 
@@ -896,7 +889,7 @@ class PDBParser:
             raise ValueError("margin must be a scalar or a length-3 sequence.")
 
         side_length = (max_corner - min_corner) + margin_arr
-        self._docking_region = [center, side_length]
+        self.set_custom_docking_range(center, side_length)
 
     def set_known_ligand_range(
         self,
@@ -941,7 +934,10 @@ class PDBParser:
             raise ValueError("margin must be a scalar or a length-3 sequence.")
 
         side_length = (max_corner - min_corner) + margin_arr
-        self._docking_region = [center, side_length]
+        self.set_custom_docking_range(center, side_length)
+
+    def clear_docking_range(self) -> None:
+        self._docking_region = None
 
     def set_custom_docking_range(
         self,
@@ -949,6 +945,7 @@ class PDBParser:
         side_length: collections.abc.Sequence[float] | np.ndarray,
     ) -> None:
         """Directly set docking box center and side lengths (each length-3)."""
+        self.clear_docking_range()
         center_arr = np.asarray(center, dtype=float)
         side_arr = np.asarray(side_length, dtype=float)
 
@@ -956,6 +953,8 @@ class PDBParser:
             raise ValueError("center must be a length-3 sequence of coordinates.")
         if side_arr.shape != (3,):
             raise ValueError("side_length must be a length-3 sequence.")
+        if not np.all(np.isfinite(center_arr)) or not np.all(np.isfinite(side_arr)):
+            raise ValueError('Docking box values must be finite.')
         if np.any(side_arr <= 0):
             raise ValueError("side_length values must be positive.")
 
@@ -1068,17 +1067,16 @@ class PDBParser:
 
         u = MDAnalysis.Universe(str(self._input_pdb))
         het_atoms = u.select_atoms("record_type HETATM")
-        excluded = {"HOH", "H2O", "WAT", "WT"}
+        excluded = self._WATER_RESNAMES
         
         # Use dict to track unique groups
-        # Key: (resname, chain, resid_or_none)
-        # - If chain exists: (resname, chain, None) - grouped by chain
-        # - If no chain: (resname, "", resid) - grouped by resid
-        groups: dict[tuple[str, str, int | None], None] = {}
+        # MDAnalysis resid selectors include the insertion code, e.g. 82A.
+        groups: dict[tuple[str, str, int | None, str], None] = {}
 
         for atom in het_atoms:
             resname = atom.resname.strip()
-            chain = (getattr(atom, "chainID", "") or getattr(atom, "segid", "") or "").strip()
+            # A missing PDB chain can have a synthetic segid such as SYSTEM.
+            chain = getattr(atom, 'chainID', '').strip()
             resid = getattr(atom, "resid", None)
             
             if resname.upper() in excluded:
@@ -1086,22 +1084,21 @@ class PDBParser:
             
             if chain:
                 # Chain ID exists, group by (resname, chain)
-                groups[(resname, chain, None)] = None
+                groups[(resname, chain, None, '')] = None
             else:
-                # No chain ID, use resid to distinguish same-named ligands
-                groups[(resname, "", resid)] = None
+                groups[(resname, '', resid, atom.icode.strip())] = None
 
         self._hetatm_labels = []
         self._hetatm_selections = []
-        for resname, chain, resid in sorted(groups):
+        for resname, chain, resid, icode in sorted(groups):
             if chain:
                 # Has chain ID
                 label = f"({resname}:{chain})"
-                selection = f"chainid {chain} and resname {resname}"
+                selection = f"record_type HETATM and chainID {chain} and resname {resname}"
             elif resid is not None:
-                # No chain, but has resid
-                label = f"({resname}:@{resid})"
-                selection = f"resname {resname} and resid {resid}"
+                # Match only blank chains, even if a named chain reuses this residue number.
+                label = f"({resname}:@{resid}{icode})"
+                selection = f"record_type HETATM and not chainID ?* and resname {resname} and resid {resid}{icode}"
             else:
                 # No chain, no resid (edge case)
                 label = f"({resname}:)"
@@ -1502,8 +1499,9 @@ class PDBParser:
             print("No water oxygen atoms found in input PDB.")
             return 0
         
-        # Count potential hydrogen bonds (polar contacts) per water residue
-        water_contact_counts = collections.Counter()
+        # The metal filter may already have added some of the same waters.
+        existing = {self._water_key(atom) for atom in u_output.select_atoms(f'resname {water_resnames}')}
+        qualified_waters = set()
         
         for water_o in input_water_oxygens:
             water_pos = water_o.position
@@ -1514,95 +1512,19 @@ class PDBParser:
             # Count contacts within cutoff distance
             n_contacts = np.sum(distances <= distance_cutoff)
             
-            if n_contacts > 0:
-                # Store unique water residue identifier
-                chain = getattr(water_o, 'chainID', '') or getattr(water_o, 'segid', '')
-                water_resid = (water_o.resname, water_o.resid, chain)
-                water_contact_counts[water_resid] = n_contacts
-        
-        # Filter waters with enough potential hydrogen bonds
-        qualified_waters = {resid for resid, count in water_contact_counts.items() 
-                          if count >= hydrogens}
+            if n_contacts >= hydrogens:
+                qualified_waters.add(self._water_key(water_o))
+        qualified_waters -= existing
         
         if not qualified_waters:
             print(f"No water molecules found with >= {hydrogens} polar contacts to protein.")
             return 0
         
-        # Collect atoms from qualified water residues
-        waters_to_add = []
-        for resname, resid, chain in qualified_waters:
-            if chain:
-                selection = f"resname {resname} and resid {resid} and (chainid {chain} or segid {chain})"
-            else:
-                selection = f"resname {resname} and resid {resid}"
-            
-            try:
-                water_atoms = u_input.select_atoms(selection)
-                if water_atoms.n_atoms > 0:
-                    waters_to_add.extend(water_atoms)
-            except Exception:
-                pass
-        
-        if not waters_to_add:
-            print("No water molecules to add.")
-            return 0
-        
-        # Read existing output PDB content
-        with open(self._output_pdb, 'r', encoding='utf-8') as f:
-            lines = f.readlines()
-        
-        # Remove trailing END/ENDMDL lines for appending
-        content_lines = []
-        end_lines = []
-        for line in lines:
-            if line.strip().startswith(('END', 'ENDMDL')):
-                end_lines.append(line)
-            else:
-                content_lines.append(line)
-        
-        # Get the highest atom serial number from existing content
-        max_serial = 0
-        for line in content_lines:
-            if line.startswith(('ATOM', 'HETATM')) and len(line) > 11:
-                try:
-                    serial = int(line[6:11].strip())
-                    max_serial = max(max_serial, serial)
-                except ValueError:
-                    pass
-        
-        # Generate HETATM lines for water atoms
-        water_lines = []
-        for i, atom in enumerate(waters_to_add):
-            serial = max_serial + i + 1
-            atom_name = atom.name[:4].ljust(4)
-            resname = atom.resname[:3].ljust(3)
-            chain = getattr(atom, 'chainID', '') or getattr(atom, 'segid', '') or 'W'
-            chain = chain[:1]
-            resid = getattr(atom, 'resid', 1)
-            x, y, z = atom.position
-            occupancy = getattr(atom, 'occupancy', 1.0)
-            tempfactor = getattr(atom, 'tempfactor', 0.0)
-            element = atom.element if hasattr(atom, 'element') and atom.element else atom_name.strip()[:1]
-            
-            # Format HETATM line according to PDB specification
-            hetatm_line = (
-                f"HETATM{serial:5d} {atom_name} {resname} {chain}{resid:4d}    "
-                f"{x:8.3f}{y:8.3f}{z:8.3f}{occupancy:6.2f}{tempfactor:6.2f}          {element:>2s}\n"
-            )
-            water_lines.append(hetatm_line)
-        
-        # Write updated content
-        with open(self._output_pdb, 'w', encoding='utf-8') as f:
-            f.writelines(content_lines)
-            f.writelines(water_lines)
-            if end_lines:
-                f.writelines(end_lines)
-            else:
-                f.write("END\n")
-        
-        n_waters = len(qualified_waters)
-        print(f"Added {n_waters} water molecule(s) ({len(waters_to_add)} atoms) to the output PDB.")
-        return n_waters
+        return self._append_waters(input_waters, qualified_waters)
+
+    @staticmethod
+    def _water_key(atom):
+        return atom.resname, atom.resid, atom.chainID.strip(), atom.icode.strip()
 
     def readd_metal_coor_waters(self, distance_cutoff: float = 2.5) -> int:
         """
@@ -1691,33 +1613,18 @@ class PDBParser:
             min_distance = distances.min()
             
             if min_distance <= distance_cutoff:
-                # Store unique water residue identifier
-                chain = getattr(water_atom, 'chainID', '') or getattr(water_atom, 'segid', '')
-                water_resid = (water_atom.resname, water_atom.resid, chain)
-                coordinating_water_resids.add(water_resid)
+                coordinating_water_resids.add(self._water_key(water_atom))
+
+        coordinating_water_resids -= {self._water_key(atom) for atom in u_output.select_atoms(water_selection)}
         
         if not coordinating_water_resids:
             print(f"No water molecules found within {distance_cutoff} Å of metal ions.")
             return 0
         
-        # Collect all atoms from coordinating water residues
-        waters_to_add = []
-        for resname, resid, chain in coordinating_water_resids:
-            if chain:
-                selection = f"resname {resname} and resid {resid} and (chainid {chain} or segid {chain})"
-            else:
-                selection = f"resname {resname} and resid {resid}"
-            
-            try:
-                water_atoms = u_input.select_atoms(selection)
-                if water_atoms.n_atoms > 0:
-                    waters_to_add.extend(water_atoms)
-            except Exception:
-                pass
-        
-        if not waters_to_add:
-            print("No water molecules to add.")
-            return 0
+        return self._append_waters(input_waters, coordinating_water_resids)
+
+    def _append_waters(self, input_waters, selected):
+        waters_to_add = [atom for atom in input_waters if self._water_key(atom) in selected]
         
         # Read existing output PDB content
         with open(self._output_pdb, 'r', encoding='utf-8') as f:
@@ -1742,15 +1649,14 @@ class PDBParser:
                 except ValueError:
                     pass
         
-        # Generate HETATM lines for water atoms
+        # Preserve chain and insertion code so later filters see the same identity.
         water_lines = []
         for i, atom in enumerate(waters_to_add):
             serial = max_serial + i + 1
             atom_name = atom.name[:4].ljust(4)
-            resname = atom.resname[:3].ljust(3)
-            chain = getattr(atom, 'chainID', '') or getattr(atom, 'segid', '') or 'W'
-            chain = chain[:1]
-            resid = getattr(atom, 'resid', 1)
+            resname = atom.resname[:4].ljust(4) if len(atom.resname) == 4 else atom.resname.rjust(3) + ' '
+            chain = atom.chainID or ' '
+            resid = atom.resid
             x, y, z = atom.position
             occupancy = getattr(atom, 'occupancy', 1.0)
             tempfactor = getattr(atom, 'tempfactor', 0.0)
@@ -1758,7 +1664,7 @@ class PDBParser:
             
             # Format HETATM line according to PDB specification
             hetatm_line = (
-                f"HETATM{serial:5d} {atom_name} {resname} {chain}{resid:4d}    "
+                f"HETATM{serial:5d} {atom_name} {resname}{chain}{resid:4d}{atom.icode:1}   "
                 f"{x:8.3f}{y:8.3f}{z:8.3f}{occupancy:6.2f}{tempfactor:6.2f}          {element:>2s}\n"
             )
             water_lines.append(hetatm_line)
@@ -1772,6 +1678,6 @@ class PDBParser:
             else:
                 f.write("END\n")
         
-        n_waters = len(coordinating_water_resids)
-        print(f"Added {n_waters} metal-coordinating water molecule(s) ({len(waters_to_add)} atoms) to the output PDB.")
+        n_waters = len(selected)
+        print(f"Added {n_waters} water molecule(s) ({len(waters_to_add)} atoms) to the output PDB.")
         return n_waters

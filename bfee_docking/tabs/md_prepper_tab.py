@@ -27,6 +27,11 @@ def _protein_source_fingerprint(export_dir):
     return f'{receptor}\n{flex}\n'
 
 
+def _prepared_protein_fingerprint(pdb):
+    # Charges are not represented by the PDB, but determine psfgen patches.
+    return f'{_file_sha256(pdb)}\n{_file_sha256(pdb.with_suffix(".pqr"))}\n'
+
+
 def _export_ready(window, export_dir):
     if (export_dir / flexible_pose.MD_EXPORT_INCOMPLETE).exists():
         window._show_warning("Incomplete pose export", "Export the selected pose to MD Prepper again before continuing.")
@@ -288,7 +293,7 @@ class MDPrepperTab(QWidget):
             # A failed prep must not validate a leftover or partially written protein.
             sources.write_text('incomplete\n', encoding='ascii')
             final_pdb = prepper.process_protein()
-            sources.write_text(fingerprint + _file_sha256(pathlib.Path(final_pdb)) + '\n', encoding='ascii')
+            sources.write_text(fingerprint + _prepared_protein_fingerprint(pathlib.Path(final_pdb)), encoding='ascii')
 
             self.main_window._show_info("Success", f"Protein processed successfully!\nOutput: {final_pdb}")
             
@@ -400,6 +405,7 @@ class MDPrepperTab(QWidget):
              return
 
         sources = fixed_files_dir / _PROTEIN_SOURCES
+        charge_file = None
         try:
             saved_fingerprint = sources.read_text(encoding='ascii')
         except FileNotFoundError:
@@ -410,13 +416,14 @@ class MDPrepperTab(QWidget):
             return
         else:
             try:
-                current_fingerprint = _protein_source_fingerprint(md_prepper_dir) + _file_sha256(protein_pdb_path) + '\n'
+                current_fingerprint = _protein_source_fingerprint(md_prepper_dir) + _prepared_protein_fingerprint(protein_pdb_path)
                 sources_match = saved_fingerprint == current_fingerprint
+                charge_file = protein_pdb_path.with_suffix('.pqr')
             except OSError:
                 sources_match = False
             if not sources_match:
                 self.main_window._show_warning(
-                    'Error', 'The exported receptor, flexible pose, or prepared protein has changed, or protein processing did not finish. '
+                    'Error', 'Protein inputs, prepared coordinates or charges are missing, outdated or incomplete. '
                     'Run Process Protein again before building the system.',
                 )
                 return
@@ -458,6 +465,8 @@ class MDPrepperTab(QWidget):
                 vmd_path=self.main_window._vmd_path
             )
 
+            if charge_file is not None:
+                prepper.analyze_protonation_states(str(charge_file))
             ionized_psf, ionized_pdb = prepper.generate_system_psf(
                 protein_pdb_path=str(protein_pdb_path),
                 ligand_pdb_path=str(ligand_pdb_path),

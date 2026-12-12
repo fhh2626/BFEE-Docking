@@ -69,6 +69,15 @@ class MainWindow(QMainWindow):
         # Set the initial size to the minimum possible to fit the content
         self.adjustSize()
     
+    def closeEvent(self, event):
+        # Do not destroy a running QThread or abandon its subprocesses.
+        workers = (self._docking_worker, self._ligand_processing_worker)
+        if any(worker is not None and worker.isRunning() for worker in workers):
+            event.ignore()
+            self._show_warning('Calculation in progress', 'Wait for ligand processing and docking to finish before closing.')
+            return
+        super().closeEvent(event)
+
     def _show_info(self, title: str, message: str):
         """Show an information message box with the application icon."""
         msg_box = QMessageBox(self)
@@ -78,6 +87,11 @@ class MainWindow(QMainWindow):
         msg_box.setWindowIcon(get_app_icon())
         msg_box.exec()
     
+    def _wait_for_workers(self):
+        for worker in (self._docking_worker, self._ligand_processing_worker):
+            if worker is not None and worker.isRunning():
+                worker.wait()
+
     def _show_warning(self, title: str, message: str):
         """Show a warning message box with a single OK button."""
         msg_box = QMessageBox(self)
@@ -198,9 +212,14 @@ class MainWindow(QMainWindow):
         config = configparser.ConfigParser(interpolation=None)
         settings_path = _get_settings_path()
         
-        # Read existing config to preserve other settings if any
+        # Never overwrite an unreadable user file when applying the default theme.
         if settings_path.exists():
-            config.read(settings_path)
+            try:
+                with settings_path.open() as stream:
+                    config.read_file(stream)
+            except (OSError, UnicodeError, configparser.Error) as exc:
+                print(f'Cannot update settings at {settings_path}: {exc}')
+                return
         
         if "General" not in config:
             config["General"] = {}
@@ -253,6 +272,8 @@ def main():
     """Main application entry point."""
     app = QApplication(sys.argv)
     window = MainWindow()
+    # Also handle quit requests which bypass the window close event.
+    app.aboutToQuit.connect(window._wait_for_workers)
     window.show()
     sys.exit(app.exec())
 

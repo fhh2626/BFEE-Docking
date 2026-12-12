@@ -152,6 +152,9 @@ class LigandTab(QWidget):
 
     def _browse_ligand_files(self):
         """Browse for ligand files (multiple selection allowed)."""
+        if not self._process_ligand_btn.isEnabled():
+            self.main_window._show_warning('Processing ligands', 'Wait for processing to finish before selecting files.')
+            return
         file_paths, _ = QFileDialog.getOpenFileNames(
             self,
             "Select Ligand File(s)",
@@ -160,6 +163,7 @@ class LigandTab(QWidget):
         )
         
         if file_paths:
+            self._clear_prepared_ligands()
             self.main_window._ligand_files = file_paths
             # Update last used directory
             self.main_window._last_dir = str(pathlib.Path(file_paths[0]).parent)
@@ -171,8 +175,16 @@ class LigandTab(QWidget):
                 display_text = f"{', '.join(file_names[:3])}, ... ({len(file_names)} files)"
             self._ligand_file_input.setText(display_text)
 
+    def _clear_prepared_ligands(self):
+        self.main_window._ligand_smiles_list = []
+        self.main_window._ligand_pdbqt_files = []
+        self._ligands_table.setRowCount(0)
+
     def process_ligand(self):
         """Process ligand files with DrugFileParser in a background thread."""
+        if self.main_window._docking_worker is not None:
+            self.main_window._show_warning('Docking in progress', 'Wait for docking to finish before replacing ligand files.')
+            return
         try:
             # Validate output directory
             if not self.main_window._output_directory:
@@ -196,7 +208,8 @@ class LigandTab(QWidget):
             self._ligand_progress.setValue(0)
             self._ligand_progress.setFormat("0% - Initializing...")
             
-            # Disable the process button during processing
+            # Prior paths may be overwritten even when only some conversions succeed.
+            self._clear_prepared_ligands()
             self._process_ligand_btn.setEnabled(False)
             
             # Get max workers
@@ -251,9 +264,8 @@ class LigandTab(QWidget):
         self._process_ligand_btn.setEnabled(True)
         
         # Get output directory
-        output_dir = pathlib.Path(self.main_window._output_directory)
-        ligand_dir = output_dir / "ligand"
-        
+        ligand_dir = pathlib.Path(pdbqt_files[0]).parent
+
         print(f"✓ Generated {len(smiles_list)} protonated SMILES")
         print(f"✓ Generated {len(pdbqt_files)} PDBQT files")
         

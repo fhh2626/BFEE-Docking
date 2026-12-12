@@ -92,7 +92,7 @@ class MDPrepper:
         
         # Cache for protonation state patches
         # Dictionary mapping patch names to list of residues: {patch_name: [(chain, resid, resname, charge), ...]}
-        self._protonation_patches: typing.Optional[typing.Dict[str, typing.List[typing.Tuple[str, int, str, float]]]] = None
+        self._protonation_patches: typing.Optional[typing.Dict[str, typing.List[typing.Tuple[str, int | str, str, float]]]] = None
         
         # Get absolute path to obabel executable (for mol2 generation)
         self._obabel_executable = third_party_tools.get_obabel_executable()
@@ -314,7 +314,7 @@ class MDPrepper:
         Parse flexible residue atoms from the flex_res PDB file.
         
         Returns:
-            Dictionary of {(chain_id, res_seq, res_name): [atoms]}
+            Dictionary of {(chain_id, res_seq, icode, res_name): [atoms]}
         """
         if self._flex_res_lines is None:
             path = pathlib.Path(self._flex_res_pdb_path)
@@ -331,7 +331,7 @@ class MDPrepper:
             if atom is None:
                 continue
             
-            key = (atom["chain_id"], atom["res_seq"], atom["res_name"])
+            key = (atom['chain_id'], atom['res_seq'], atom['icode'], atom['res_name'])
             flex_atoms[key].append(atom)
         
         return dict(flex_atoms)
@@ -339,7 +339,8 @@ class MDPrepper:
     def _get_receptor_residue_atoms(
         self, 
         chain: str, 
-        res_seq: int, 
+        res_seq: int,
+        icode: str,
         res_name: str,
         sidechain_only: bool = True,
         backbone_only: bool = False
@@ -350,6 +351,7 @@ class MDPrepper:
         Args:
             chain: Chain ID
             res_seq: Residue sequence number
+            icode: Residue insertion code, or an empty string
             res_name: Residue name
             sidechain_only: If True, only return side chain atoms (excludes backbone)
             backbone_only: If True, only return backbone atoms (N, CA, C, O)
@@ -361,7 +363,7 @@ class MDPrepper:
             with open(self._receptor_pdb_path, 'r', encoding='utf-8') as f:
                 self._receptor_lines = f.readlines()
         
-        backbone_atoms = {"N", "CA", "C", "O"}
+        backbone_atoms = {"N", "CA", "C", "O", "OXT", "OT1", "OT2"}
         atoms = []
         
         for line in self._receptor_lines:
@@ -370,7 +372,8 @@ class MDPrepper:
                 continue
             
             if (atom["chain_id"] == chain and 
-                atom["res_seq"] == res_seq and 
+                atom["res_seq"] == res_seq and
+                atom["icode"] == icode and
                 atom["res_name"] == res_name):
                 
                 is_backbone = atom["atom_name"] in backbone_atoms
@@ -696,18 +699,18 @@ class MDPrepper:
                 self._receptor_lines = f.readlines()
         
         # Build corrected residues
-        corrected_residues = {}  # {(chain, res_seq): [corrected_atoms]}
-        
+        corrected_residues = {}
+
         for key, atoms in flex_atoms_dict.items():
-            chain, res_seq, res_name = key
-            print(f"\n  Processing flexible residue: {chain}:{res_seq} ({res_name})")
+            chain, res_seq, icode, res_name = key
+            print(f"\n  Processing flexible residue: {chain}:{res_seq}{icode} ({res_name})")
             print(f"    Input atoms from PDBQT ({len(atoms)} total):")
             for i, at in enumerate(atoms):
                 print(f"      [{i}] '{at.get('atom_name', '?')}' elem={at.get('element', '?')} coord=({at['x']:.3f}, {at['y']:.3f}, {at['z']:.3f})")
             
             # Get backbone atoms from receptor for coordinate-based filtering
             receptor_backbone = self._get_receptor_residue_atoms(
-                chain, res_seq, res_name, sidechain_only=False, backbone_only=True
+                *key, sidechain_only=False, backbone_only=True
             )
             
             # Filter backbone atoms using coordinate comparison
@@ -722,7 +725,7 @@ class MDPrepper:
             
             # Get reference atoms from receptor
             receptor_atoms = self._get_receptor_residue_atoms(
-                chain, res_seq, res_name, sidechain_only=True
+                *key, sidechain_only=True
             )
             
             print(f"    Receptor reference sidechain atoms ({len(receptor_atoms)} atoms):")
@@ -730,61 +733,30 @@ class MDPrepper:
                 print(f"      [{i}] '{at.get('atom_name', '?')}' elem={at.get('element', '?')} coord=({at['x']:.3f}, {at['y']:.3f}, {at['z']:.3f})")
             
             if not receptor_atoms:
-                continue
-            
+                raise ValueError(f'No matching receptor sidechain for {chain}:{res_seq}{icode} ({res_name}).')
+
             # Match and correct atom names
             corrected = self._match_atoms_and_assign_names(
                 sidechain_atoms, receptor_atoms
             )
             
-            # Sort by receptor order
-            corrected = self._sort_atoms_by_receptor_order(corrected, receptor_atoms)
-            
-            corrected_residues[(chain, res_seq)] = corrected
-        
-        # Build output: replace residues in receptor with corrected ones
-        backbone_names = {"N", "CA", "C", "O"}
+            # Update only matched atoms, in their original slots. The carbonyl
+            # oxygen may be missing or appear after a sidechain in the input.
+            names = {atom['atom_name'] for atom in receptor_atoms}
+            by_name = {atom['atom_name']: atom for atom in corrected}
+            if len(names) != len(receptor_atoms) or len(by_name) != len(corrected) or not names.issuperset(by_name):
+                raise ValueError(f'Ambiguous sidechain atom mapping for {chain}:{res_seq}{icode} ({res_name}).')
+            corrected_residues[key] = by_name
+
         new_lines = []
-        current_residue_key = None
-        residue_backbone_written = False
-        
         for line in self._receptor_lines:
             atom = self._parse_pdb_line(line)
-            
-            if atom is None:
-                # Non-ATOM line, keep as-is (TER, END, etc.)
-                new_lines.append(line)
-                continue
-            
-            key = (atom["chain_id"], atom["res_seq"])
-            
-            if key in corrected_residues:
-                # This residue needs replacement
-                if key != current_residue_key:
-                    # New flexible residue, reset state
-                    current_residue_key = key
-                    residue_backbone_written = False
-                
-                # Keep backbone atoms from receptor
-                if atom["atom_name"] in backbone_names:
-                    new_lines.append(line)
-                    
-                    # After writing backbone, insert corrected sidechain
-                    if atom["atom_name"] == "O" and not residue_backbone_written:
-                        residue_backbone_written = True
-                        # Get last atom serial
-                        last_serial = atom["atom_serial"]
-                        
-                        for corrected_atom in corrected_residues[key]:
-                            last_serial += 1
-                            corrected_atom["atom_serial"] = last_serial
-                            new_line = self._format_pdb_line(corrected_atom)
-                            new_lines.append(new_line + "\n")
-                # Skip original sidechain atoms (they will be replaced)
-            else:
-                # Not a flexible residue, keep as-is
-                new_lines.append(line)
-                current_residue_key = None
+            if atom is not None:
+                key = (atom['chain_id'], atom['res_seq'], atom['icode'], atom['res_name'])
+                replacement = corrected_residues.get(key, {}).get(atom['atom_name'])
+                if replacement is not None:
+                    line = line[:30] + replacement['original_line'][30:54] + line[54:]
+            new_lines.append(line)
         
         # Write output
         with open(str(output_path), 'w', encoding='utf-8') as f:
@@ -827,7 +799,6 @@ class MDPrepper:
         
         # Temporary files
         temp_clean_pdb = output_path.with_name("temp_clean.pdb")
-        temp_pqr = output_path.with_suffix(".pqr")
         
         # Step 1: Clean the PDB file using BioPython
         # - This fixes the AutoDock-style element types
@@ -864,7 +835,9 @@ class MDPrepper:
         # Step 2: Run pdb2pqr on the cleaned PDB
         # Note: --titration-state-method propka is required to use PROPKA for pKa prediction
         # Without this, PDB2PQR will use standard protonation states regardless of pH
-        # Use third_party_tools.run_pdb2pqr which has the propka monkey patch applied
+        # Use a fresh path so an old PQR cannot satisfy this invocation.
+        stage = tempfile.TemporaryDirectory(dir=output_path.parent)
+        temp_pqr = pathlib.Path(stage.name) / output_path.with_suffix('.pqr').name
         try:
             third_party_tools.run_pdb2pqr(
                 input_pdb=str(temp_clean_pdb),
@@ -876,17 +849,19 @@ class MDPrepper:
             )
             
             # Step 3: Convert PQR back to PDB using BioPython
-            if temp_pqr.exists():
-                parser = Bio.PDB.PDBParser(QUIET=True)
-                structure = parser.get_structure("protein", str(temp_pqr))
-                io = Bio.PDB.PDBIO()
-                io.set_structure(structure)
-                io.save(str(output_path))
-                
-                # Step 4: Analyze protonation states from PQR file
-                print("\nAnalyzing protonation states from PDB2PQR output...")
-                self.analyze_protonation_states(str(temp_pqr))
-                
+            if not temp_pqr.is_file() or not temp_pqr.stat().st_size:
+                raise RuntimeError('PDB2PQR did not produce a non-empty protein PQR file.')
+            parser = Bio.PDB.PDBParser(QUIET=True)
+            structure = parser.get_structure("protein", str(temp_pqr))
+            io = Bio.PDB.PDBIO()
+            io.set_structure(structure)
+            io.save(str(output_path))
+
+            print("\nAnalyzing protonation states from PDB2PQR output...")
+            self.analyze_protonation_states(str(temp_pqr))
+            if not cleanup_temp_files:
+                temp_pqr.replace(output_path.with_suffix('.pqr'))
+
         except RuntimeError as e:
             print(f"Error running pdb2pqr: {e}")
             raise
@@ -894,8 +869,7 @@ class MDPrepper:
             # Clean up temporary files
             if temp_clean_pdb.exists():
                 temp_clean_pdb.unlink()
-            if cleanup_temp_files and temp_pqr.exists():
-                temp_pqr.unlink()
+            stage.cleanup()
         
         return str(output_path)
 
@@ -932,7 +906,7 @@ class MDPrepper:
             lines = f.readlines()
         
         # First pass: Identify HIS residues and their hydrogen atoms
-        # Key: (chain_id, res_seq) -> {"has_HD1": bool, "has_HE2": bool}
+        # Distinct insertion codes can have different protonation states.
         his_residues: dict = {}
         
         for line in lines:
@@ -951,8 +925,8 @@ class MDPrepper:
                 continue
             
             atom_name = line[12:16].strip()
-            key = (chain_id, res_seq)
-            
+            key = (chain_id, res_seq, line[26:27].strip())
+
             if key not in his_residues:
                 his_residues[key] = {"has_HD1": False, "has_HE2": False}
             
@@ -1002,7 +976,7 @@ class MDPrepper:
                 new_lines.append(line)
                 continue
             
-            key = (chain_id, res_seq)
+            key = (chain_id, res_seq, line[26:27].strip())
             new_name = his_new_names.get(key, "HIS")
             
             # Replace residue name in the line (columns 18-20, 1-indexed)
@@ -1016,8 +990,8 @@ class MDPrepper:
         
         # Print summary
         for key, new_name in his_new_names.items():
-            chain, resid = key
-            print(f"  HIS {chain}:{resid} -> {new_name}")
+            chain, resid, insertion = key
+            print(f"  HIS {chain}:{resid}{insertion} -> {new_name}")
         
         return str(output_path)
     
@@ -1025,7 +999,7 @@ class MDPrepper:
         self,
         pqr_path: str,
         charge_threshold: float = 0.3
-    ) -> typing.Dict[str, typing.List[typing.Tuple[str, int, str, float]]]:
+    ) -> typing.Dict[str, typing.List[typing.Tuple[str, int | str, str, float]]]:
         """
         Analyze protonation states of ionizable residues from PDB2PQR output PQR file.
         
@@ -1077,7 +1051,10 @@ class MDPrepper:
                 res_name = line[17:20].strip()
                 chain_id = line[21:22].strip()
                 res_seq = int(line[22:26].strip())
-                
+                insertion = line[26:27].strip()
+                if insertion:
+                    res_seq = f'{res_seq}{insertion}'
+
                 # PQR format: charge is after coordinates
                 # Typically: x(8.3f) y(8.3f) z(8.3f) charge(8.4f) radius(7.4f)
                 parts = line[30:].split()
@@ -1101,9 +1078,14 @@ class MDPrepper:
             'LSN': [],    # Deprotonated LYS (charge ~ 0, neutral)
         }
         
+        # The bundled CHARMM NTER/CTER groups carry their own charges.
+        # Do not mistake a charged terminus for a change in side-chain state.
+        backbone = {'N', 'H', 'HN', 'H1', 'H2', 'H3', 'HT1', 'HT2', 'HT3', 'CA', 'HA',
+                    'C', 'O', 'OXT', 'OT1', 'OT2', 'O1', 'O2', 'HXT'}
         for key, data in residue_charges.items():
             res_name, chain_id, res_seq = key
-            total_charge = data["total_charge"]
+            sidechain = [q for name, q in data['atoms'] if name not in backbone]
+            total_charge = sum(sidechain) if sidechain else data['total_charge']
             
             # Check each residue type
             if res_name == "CYS":
@@ -1361,6 +1343,7 @@ class MDPrepper:
             segment_id = atom.get('segment_id', '').strip()
             chain_id = atom['chain_id'].strip() if atom['chain_id'] else ''
             
+            res_seq = atom['res_seq']
             # Handle empty segment_id and chain_id
             if not segment_id and not chain_id:
                 print(f"  Warning: Atom at res {res_seq} has no chain/segment ID, defaulting to 'PROT'")
@@ -1369,9 +1352,8 @@ class MDPrepper:
             if not chain_id:
                 chain_id = segment_id
             
-            res_seq = atom['res_seq']
             res_name = atom['res_name']
-            
+
             # Track unique residues
             res_key = (segment_id, res_seq, res_name)
             if res_key not in residue_set:
@@ -1872,6 +1854,9 @@ class MDPrepper:
         if self._protonation_patches:
             lines.append("# Apply protonation state patches")
             for patch_name, residues in self._protonation_patches.items():
+                # CYM is a RESI, not a PRES, in top_all36_prot.rtf.
+                if patch_name == 'CYM':
+                    patch_name = 'CYSD'
                 if residues:
                     lines.append(f"# {patch_name} patch")
                     for chain, resid, resname, charge in residues:
@@ -3362,7 +3347,8 @@ class MDPrepper:
         protonated_out = temp_files_dir / "protein_protonated.pdb"
         protonated_pdb_path = self.add_hydrogens(
             input_pdb_path=fixed_pdb_path,
-            output_pdb_path=str(protonated_out)
+            output_pdb_path=str(protonated_out),
+            cleanup_temp_files=False,
         )
         print(f"Protonated PDB: {protonated_pdb_path}")
         
@@ -3373,6 +3359,9 @@ class MDPrepper:
             input_pdb_path=protonated_pdb_path,
             output_pdb_path=str(final_out)
         )
+        # The GUI creates a separate prepper for PSF generation. Preserve the
+        # charge data alongside the prepared PDB so it can recover the patches.
+        protonated_out.with_suffix('.pqr').replace(final_out.with_suffix('.pqr'))
         print(f"Final processed protein PDB: {final_pdb_path}")
         
         return final_pdb_path
@@ -3640,11 +3629,49 @@ class MDPrepper:
             missing = [name for name in files if not (stage / name).is_file()]
             if missing:
                 raise RuntimeError(f"Incomplete system output: {', '.join(missing)}")
+            self._publish_system(stage, final_dir, files)
+        return str(final_dir / "ionized.psf"), str(final_dir / "ionized.pdb")
+
+    @staticmethod
+    def _publish_system(stage: pathlib.Path, final_dir: pathlib.Path, files: list[str]) -> None:
+        """Publish a complete system, restoring the previous files on a failed move."""
+        # Keep backups outside the temporary stage so even a failed rollback is recoverable.
+        backup = pathlib.Path(tempfile.mkdtemp(prefix='previous-state-', dir=final_dir))
+        run_files = ('state.xml', 'state_box.json', 'trajectory.dcd')
+        old_system = list(files)
+        if 'ligand.str' not in files:
+            old_system.append('ligand.str')
+        moved = []
+        installed = []
+        try:
+            for name in (*run_files, *old_system):
+                target = final_dir / name
+                if target.is_file() or target.is_symlink():
+                    target.replace(backup / name)
+                    moved.append(name)
             for name in files:
                 (stage / name).replace(final_dir / name)
-            if temp_str_path is None:
-                (final_dir / "ligand.str").unlink(missing_ok=True)
-        return str(final_dir / "ionized.psf"), str(final_dir / "ionized.pdb")
+                installed.append(name)
+        except OSError as exc:
+            errors = []
+            for name in reversed(installed):
+                if name not in moved:
+                    try:
+                        (final_dir / name).unlink(missing_ok=True)
+                    except OSError as error:
+                        errors.append(error)
+            for name in reversed(moved):
+                try:
+                    (backup / name).replace(final_dir / name)
+                except OSError as error:
+                    errors.append(error)
+            if errors:
+                raise RuntimeError(f'Incomplete system rollback. Check {backup} before using this system: {errors}') from exc
+            backup.rmdir()
+            raise
+        # A retained trajectory needs its original topology and parameters for analysis.
+        if not any(name in moved for name in run_files):
+            shutil.rmtree(backup)
 
     def copy_openmm_scripts(self, destination_dir: str, enhanced_sampling: bool = False) -> None:
         """
