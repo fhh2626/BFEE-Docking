@@ -8,6 +8,7 @@ from PySide6.QtCore import QSignalBlocker, Qt
 
 from .. import pdb_parser
 from ..gui_utils import get_app_icon
+from ..mmcif import MMCIF_SUFFIXES, normalize_pdb_id
 from ..pymol_viewer import watch_pymol
 
 class ProteinTab(QWidget):
@@ -48,6 +49,7 @@ class ProteinTab(QWidget):
         
         self._pdb_id_input = QLineEdit()
         self._pdb_id_input.setPlaceholderText("e.g., 1BBZ")
+        self._pdb_id_input.setToolTip("Download PDBx/mmCIF from RCSB. Extended PDB IDs are also accepted.")
         pdb_id_layout.addWidget(self._pdb_id_input)
         
         layout.addLayout(pdb_id_layout)
@@ -58,7 +60,7 @@ class ProteinTab(QWidget):
         protein_file_layout.addWidget(self._protein_label)
         
         self._protein_file_input = QLineEdit()
-        self._protein_file_input.setPlaceholderText("Select protein file...")
+        self._protein_file_input.setPlaceholderText("Select PDB or PDBx/mmCIF file...")
         protein_file_layout.addWidget(self._protein_file_input)
         
         self._browse_protein_btn = QPushButton("Browse")
@@ -87,6 +89,7 @@ class ProteinTab(QWidget):
         
         self._chains_input = QLineEdit()
         self._chains_input.setText("A")
+        self._chains_input.setToolTip("Enter comma-separated chain IDs, or leave empty for all chains.")
         ph_chains_layout.addWidget(self._chains_input)
         
         # Consider Ligand in Protonation checkbox
@@ -157,7 +160,7 @@ class ProteinTab(QWidget):
         
         self._radio_blind_docking = QRadioButton("Blind Docking")
         self._radio_from_pocketeer = QRadioButton("From Pocketeer")
-        self._radio_from_ligand = QRadioButton("From Ligand in PDB")
+        self._radio_from_ligand = QRadioButton("From Ligand in Structure")
         self._radio_specify_manually = QRadioButton("Specify Manually")
         # Note: All radio buttons start unchecked
         
@@ -345,12 +348,14 @@ class ProteinTab(QWidget):
     def _browse_protein_file(self):
         """Browse for protein file."""
         from PySide6.QtWidgets import QFileDialog
-        
+
+        mmcif_patterns = " ".join(f"*{suffix}" for suffix in MMCIF_SUFFIXES)
         file_path, _ = QFileDialog.getOpenFileName(
             self,
             "Select Protein File",
             self.main_window._last_dir,
-            "PDB Files (*.pdb);;All Files (*.*)"
+            f"Protein Structures (*.pdb {mmcif_patterns});;All Files (*.*)",
+            options=QFileDialog.Option.DontResolveSymlinks,
         )
         
         if file_path:
@@ -414,7 +419,8 @@ class ProteinTab(QWidget):
                     self.main_window._show_warning("Error", "Please enter a PDB ID.")
                     return
                 
-                # For PDB ID, we need a temporary input file path
+                pdb_id = normalize_pdb_id(pdb_id)
+                # Store the normalized RCSB input separately from the prepared receptor.
                 input_pdb = receptor_dir / f"{pdb_id}.pdb"
                 self.main_window._protein_parser = pdb_parser.PDBParser(
                     input_pdb=str(input_pdb),
@@ -527,10 +533,12 @@ class ProteinTab(QWidget):
                 self._ligand_combo.addItem("No ligands available")
             self._ligand_combo.blockSignals(False)
             
-            self.main_window._show_info("Success", 
+            input_notes = self.main_window._protein_parser.get_input_notes()
+            notes = "\n\n" + "\n".join(input_notes) if input_notes else ""
+            self.main_window._show_info("Success",
                 f"Protein processing completed successfully!\n\n"
                 f"Output PDB: {output_pdb}\n"
-                f"Output PDBQT: {self.main_window._protein_parser.get_generated_pdbqt_path()}")
+                f"Output PDBQT: {self.main_window._protein_parser.get_generated_pdbqt_path()}{notes}")
             
         except Exception as e:
             self.main_window._show_error("Error", f"Error processing protein:\n{str(e)}")

@@ -6,7 +6,7 @@ Author: Haohao Fu (fhh2626@nankai.edu.cn, fhh2626@gmail.com)
 
 BFEE-Docking is an open-source companion platform to BFEE3 for automated structure-based drug discovery workflows. It integrates virtual screening, flexible redocking, MD preparation, MM-GBSA calculations, and BFEE3-based absolute binding free-energy calculations into a single graphical workflow.
 
-Starting from a standard protein PDB file and a ligand database in SMI/SDF/MOL2 format, BFEE-Docking can automate many routine preparation steps, including protein cleaning, pH-dependent protonation-state assignment, ligand preprocessing, binding-site definition, docking/redocking, file-format conversion, and preparation of downstream MD or free-energy calculation files.
+Starting from a protein structure in PDB or PDBx/mmCIF format and a ligand database in SMI/SDF/MOL2 format, BFEE-Docking can automate many routine preparation steps, including protein cleaning, pH-dependent protonation-state assignment, ligand preprocessing, binding-site definition, docking/redocking, file-format conversion, and preparation of downstream MD or free-energy calculation files.
 
 BFEE-Docking also interfaces with PyMOL, allowing users to visualize binding pockets, docking boxes, docked ligand conformations, and flexible residues during the workflow.
 
@@ -60,6 +60,13 @@ BFEE-Docking requires Python 3.11 or later.
 ```bash
 pip install bfee-docking
 ```
+
+### Protein structure input
+
+- **From PDB ID** downloads PDBx/mmCIF from RCSB. Both four-character IDs (e.g., `1BBZ`) and extended IDs (e.g., `pdb_00001bbz`) are accepted.
+- **From File** accepts PDB (`.pdb`) and PDBx/mmCIF (`.cif`, `.mmcif`, optionally compressed with gzip).
+
+The receptor preparation workflow converts mmCIF coordinates to PDB internally and leaves local source files unchanged. For structures with multiple models, it uses the first model. Enter the source chain IDs in **Chains**, or leave it empty to use all chains. For mmCIF, the source IDs are the author IDs when available, otherwise the label IDs for unknown chains. The completion message lists any chain IDs mapped to single characters. Use those mapped IDs in the docking and flexible residue controls. Structures that cannot fit the downstream PDB format, such as models with more than 62 named chains or 99,999 atoms, must be reduced to a smaller receptor before import.
 
 ### Local PyDock Torch backend
 
