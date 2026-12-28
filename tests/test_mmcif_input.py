@@ -45,6 +45,13 @@ ATOM 6 C CA A ALA X 1 B 50 51 52 0.60 20.00 82 LONG 2
 #
 """
 
+PYMOL_MMCIF = (
+    MMCIF.split("ATOM 1 ", 1)[0].replace("_atom_site.auth_seq_id\n", "")
+    + "_atom_site.label_entity_id\n"
+    "ATOM 1 C CA . ALA X 82 B 1 2 3 1.00 20.00 A 1 1\n"
+    "HETATM 2 C C1 . A1IPJ Z 701 ? 8 9 10 1.00 25.00 A 1 2\n"
+)
+
 
 class MMCIFInputTests(unittest.TestCase):
     def setUp(self):
@@ -250,12 +257,77 @@ class MMCIFInputTests(unittest.TestCase):
         self.assertIsInstance(failure.exception.__cause__, IncompleteRead)
         self.assertEqual(downloaded.read_bytes(), b"previous input")
 
+    def test_extended_ligand_ids_keep_distinct_names_and_docking_centers(self):
+        content = MMCIF.replace(". LIG Z", ". A1IPJ Z").replace(
+            "ATOM 6 C",
+            "HETATM 7 N N1 . A1IPJ Z . ? 8 9 10 1.00 25.00 201 LONG 1\n"
+            "HETATM 8 C C1 . A1IPK V . ? 11 12 13 1.00 25.00 203 LONG 1\n"
+            "HETATM 9 C C1 . Z00 U . ? 14 15 16 1.00 25.00 204 LONG 1\n"
+            "ATOM 6 C",
+        )
+        source = self.root / "extended.cif"
+        source.write_text(content, encoding="ascii")
+        for online in (False, True):
+            with self.subTest(online=online):
+                if online:
+                    with patch("bfee_docking.mmcif.urllib.request.urlopen", return_value=io.BytesIO(content.encode())):
+                        parser = PDBParser(str(self.root / "downloaded.pdb"), str(self.output), pdb_id="9gu4")
+                else:
+                    parser = PDBParser(str(source), str(self.output))
+                    self.addCleanup(parser._normalized_input.cleanup)
+                parser.renew_output()
+                names = [line[17:20].strip() for line in self.output.read_text().splitlines()
+                         if line.startswith("HETATM")]
+                self.assertEqual(names, ["Z01", "HOH", "Z01", "Z02", "Z00"])
+                centers = {"(A1IPJ:B)": [8, 9, 10], "(A1IPK:B)": [11, 12, 13], "(Z00:B)": [14, 15, 16]}
+                self.assertCountEqual(parser.get_hetatm_labels(), centers)
+                for label, center in centers.items():
+                    parser.set_known_ligand_range(label, margin=6)
+                    self.assertEqual(parser.get_generated_docking_range()[0].tolist(), center)
+                self.assertIn("A1IPJ → Z01", " ".join(parser.get_input_notes()))
+                self.assertEqual(source.read_text(encoding="ascii"), content)
+
+    def test_pymol_export_can_use_a_sequence_number_for_an_extended_ligand(self):
+        source = self.root / "pymol.cif"
+        source.write_text(PYMOL_MMCIF, encoding="ascii")
+        parser = PDBParser(str(source), str(self.output))
+        self.addCleanup(parser._normalized_input.cleanup)
+        self.assertEqual(parser.get_hetatm_labels(), ["(A1IPJ:A)"])
+        parser.set_known_ligand_range("(A1IPJ:A)", margin=6)
+        self.assertEqual(parser.get_generated_docking_range()[0].tolist(), [8, 9, 10])
+        parser.renew_output()
+        line = next(line for line in self.output.read_text().splitlines() if line.startswith("HETATM"))
+        self.assertEqual(line[17:26], "Z00 A 701")
+
+    def test_nonpolymer_entity_type_takes_precedence_over_label_seq_id(self):
+        source = self.root / "entity.cif"
+        content = PYMOL_MMCIF.replace("ATOM 1 C CA . ALA X 82 B 1 2 3 1.00 20.00 A 1 1\n", "")
+        source.write_text(content + "#\nloop_\n_entity.id\n_entity.type\n2 non-polymer\n", encoding="ascii")
+        self.assertEqual(mmcif_to_pdb(source).component_aliases, {"A1IPJ": "Z00"})
+
+    def test_polymer_entities_and_multiresidue_groups_are_not_aliased(self):
+        entity_metadata = "#\nloop_\n_entity.id\n_entity.type\n1 polymer\n2 polymer\n"
+        polymer_sequence = "#\nloop_\n_entity_poly.entity_id\n_entity_poly.type\n2 'polypeptide(L)'\n"
+        second_residue = "HETATM 3 C C1 . A1IPJ Z 702 ? 11 12 13 1.00 25.00 A 1 2\n"
+        for content in (
+            PYMOL_MMCIF + entity_metadata,
+            PYMOL_MMCIF + polymer_sequence,
+            PYMOL_MMCIF.replace("25.00 A 1 2", "25.00 A 1 1"),
+            PYMOL_MMCIF + second_residue,
+        ):
+            with self.subTest(content=content):
+                source = self.root / "polymer.cif"
+                source.write_text(content, encoding="ascii")
+                with self.assertRaisesRegex(ValueError, "identifier 'A1IPJ'"):
+                    mmcif_to_pdb(source)
+
     def test_unrepresentable_fields_raise_instead_of_truncating(self):
         source = self.root / "invalid.cif"
         for old, new, message in (
             ("82 LONG 1", "10000 LONG 1", "residue number 10000"),
             ("B 1 2 3", "B -1000 2 3", "number '-1000'"),
-            (". LIG Z", ". LONG5 Z", "identifier 'LONG5'"),
+            ("A ALA X", "A LONG5 X", "identifier 'LONG5'"),
+            (". LIG Z .", ". LONG5 Z 3", "identifier 'LONG5'"),
         ):
             with self.subTest(message=message):
                 source.write_text(MMCIF.replace(old, new), encoding="utf-8")
@@ -273,7 +345,7 @@ class MMCIFInputTests(unittest.TestCase):
     def test_file_dialog_accepts_mmcif_and_processes_the_selected_file(self):
         self.app = QApplication.instance() or QApplication([])
         source = self.root / "protein.cif"
-        source.write_text(MMCIF, encoding="utf-8")
+        source.write_text(MMCIF.replace(". LIG Z", ". A1IPJ Z"), encoding="utf-8")
         window = SimpleNamespace(
             _last_dir=str(self.root), _output_directory=str(self.root),
             _docking_tab=Mock(), _show_info=Mock(), _show_error=Mock(),
@@ -292,5 +364,6 @@ class MMCIFInputTests(unittest.TestCase):
         self.addCleanup(gc.collect)
         window._show_error.assert_not_called()
         self.assertIs(process.call_args.args[0], window._protein_parser)
-        self.assertEqual(tab._ligand_combo.currentText(), "(LIG:B)")
+        self.assertEqual(tab._ligand_combo.currentText(), "(A1IPJ:B)")
         self.assertIn("LONG → B", window._show_info.call_args.args[1])
+        self.assertIn("A1IPJ → Z00", window._show_info.call_args.args[1])
