@@ -4,6 +4,7 @@
 # Standard library imports
 import collections
 import collections.abc
+import itertools
 import os
 import pathlib
 import shutil
@@ -14,6 +15,7 @@ import tempfile
 import textwrap
 
 from . import third_party_tools
+from .mmcif import MMCIF_SUFFIXES, download_mmcif, mmcif_to_pdb
 from .pymol_viewer import launch_pymol
 
 # Add third_party directory to Python path for bundled packages (e.g., pocketeer)
@@ -29,7 +31,7 @@ import numpy as np
 import pocketeer
 
 class PDBParser:
-    """Manage paired input/output PDB paths and convenience helpers."""
+    """Normalize receptor inputs and manage the PDB-based preparation workflow."""
 
     # Common metal ion residue names in PDB files
     _METAL_ION_RESNAMES = {
@@ -70,8 +72,9 @@ class PDBParser:
         pdb_id: str | None = None,
         unit_structure: bool = False,
     ) -> None:
-        """Store both the source (input) and generated (output) paths."""
-        self._input_pdb = pathlib.Path(input_pdb).resolve()
+        """Accept a local PDB/mmCIF or fetch an RCSB entry into the input PDB path."""
+        source = pathlib.Path(input_pdb)
+        self._input_pdb = source.resolve()
         self._output_pdb = pathlib.Path(output_pdb).resolve()
         self._docking_region: list[np.ndarray] | None = None
         self._hetatm_labels: list[str] = []
@@ -79,36 +82,58 @@ class PDBParser:
         self._generated_pdbqt_file: pathlib.Path | None = None
         self._detected_pockets: list | None = None
         self._pdbqt_generic_metal_warnings: list[str] = []
+        self._mmcif_chain_ids: dict[str, str] = {}
+        self._input_notes: list[str] = []
+        self._mmcif_altloc_groups: list[int] = []
         
         # Get absolute path to obabel executable
         self._obabel_executable = third_party_tools.get_obabel_executable()
 
         if pdb_id is not None:
-            self._input_pdb.parent.mkdir(parents=True, exist_ok=True)
-            self._fetch_pdb(pdb_id, unit_structure)
+            self._fetch_receptor(pdb_id, unit_structure)
+        else:
+            # A symlink can carry the format suffix even if its target has none.
+            if not source.name.lower().endswith(MMCIF_SUFFIXES):
+                source = self._input_pdb
+            if source.name.lower().endswith(MMCIF_SUFFIXES):
+                pdb = self._load_mmcif(source)
+                # Keep one normalized snapshot for Renew and all input-based selections.
+                self._normalized_input = tempfile.TemporaryDirectory(
+                    prefix="bfee-mmcif-", ignore_cleanup_errors=True
+                )
+                self._input_pdb = pathlib.Path(self._normalized_input.name) / "input.pdb"
+                self._input_pdb.write_text(pdb, encoding="ascii")
 
         self._collect_hetatm_molecules()
 
-    def _fetch_pdb(self, pdb_id: str, unit_structure: bool) -> None:
-        """Run pdb_fetch and write its stdout to the input PDB file."""
-        cmd = ["pdb_fetch"]
-        if unit_structure:
-            cmd.append("-biounit")
-        cmd.append(pdb_id)
-        
-        try:
-            completed = subprocess.run(cmd, check=True, capture_output=True, text=True)
-            self._input_pdb.write_text(completed.stdout, encoding="utf-8")
-        except subprocess.CalledProcessError as e:
-            error_msg = f"Failed to fetch PDB '{pdb_id}'"
-            if e.stderr:
-                error_msg += f"\nError details: {e.stderr.strip()}"
-            raise RuntimeError(error_msg) from e
-        except FileNotFoundError:
-            raise FileNotFoundError(
-                "pdb_fetch command not found. Please ensure pdb-tools is installed."
-            )
-            
+    def _load_mmcif(self, source: pathlib.Path) -> str:
+        receptor = mmcif_to_pdb(source)
+        self._mmcif_chain_ids = receptor.chain_aliases
+        self._input_notes = receptor.notes
+        self._mmcif_altloc_groups = receptor.altloc_groups
+        return receptor.pdb
+
+    def _fetch_receptor(self, pdb_id: str, unit_structure: bool) -> None:
+        """Download mmCIF and replace the input PDB only after successful conversion."""
+        self._input_pdb.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=self._input_pdb.parent) as tmp:
+            source = pathlib.Path(tmp) / self._input_pdb.with_suffix(".cif").name
+            download_mmcif(pdb_id, source, unit_structure)
+            pdb = self._load_mmcif(source)
+            normalized = source.with_suffix(".pdb")
+            normalized.write_text(pdb, encoding="ascii")
+            normalized.replace(self._input_pdb)
+
+    def get_input_notes(self) -> list[str]:
+        """Report first-model selection and chain aliases from mmCIF conversion."""
+        return self._input_notes.copy()
+
+    def _read_input_structure(self) -> MDAnalysis.Universe:
+        # The reader loads the first frame immediately. Release its file handle
+        # so Windows can replace a fetched source or clean up a converted one.
+        structure = MDAnalysis.Universe(str(self._input_pdb))
+        structure.trajectory.close()
+        return structure
 
     def renew_output(self) -> None:
         """Overwrite the output PDB by copying the input file in place."""
@@ -199,31 +224,28 @@ class PDBParser:
             print("Warning: PDB file has no chain IDs. Skipping chain selection.")
             return
         
-        # Parse requested chains
-        if isinstance(chains, list):
-            requested_chains = set(chains)
-            chain_arg = ",".join(chains)
-        else:
-            requested_chains = set(c.strip() for c in chains.split(',') if c.strip())
-            chain_arg = chains
-        
-        # Check if any requested chain exists in the PDB
-        matching_chains = requested_chains & available_chains
+        # Match source IDs before translating them to pdb_selchain's one-character IDs.
+        # In particular, the default "A" must not match an alias for an unrelated chain.
+        source_chains = {pdb_id: source_id for source_id, pdb_id in self._mmcif_chain_ids.items()}
+        available_source_ids = {source_chains.get(c, c) for c in available_chains}
+        chain_ids = chains if isinstance(chains, list) else chains.split(',')
+        requested_chains = {item.strip() for item in chain_ids if item.strip()}
+        matching_chains = requested_chains & available_source_ids
         
         if not matching_chains:
             # No matching chains found - warn user and keep all chains (skip selection)
-            print(f"Warning: Requested chain(s) '{chain_arg}' not found in PDB. "
-                  f"Available chains: {', '.join(sorted(available_chains))}. "
+            print(f"Warning: Requested chain(s) '{', '.join(sorted(requested_chains))}' not found in the input structure. "
+                  f"Available chains: {', '.join(sorted(available_source_ids))}. "
                   f"Keeping all chains.")
             return
         
         # If only some chains match, use only the matching ones
         if matching_chains != requested_chains:
-            missing = requested_chains - available_chains
-            print(f"Warning: Chain(s) '{', '.join(sorted(missing))}' not found in PDB. "
+            missing = requested_chains - available_source_ids
+            print(f"Warning: Chain(s) '{', '.join(sorted(missing))}' not found in the input structure. "
                   f"Selecting only available chains: {', '.join(sorted(matching_chains))}")
-            chain_arg = ",".join(sorted(matching_chains))
 
+        chain_arg = ",".join(sorted(self._mmcif_chain_ids.get(c, c) for c in matching_chains))
         self._run_pdb_tool(
             "pdb_selchain",
             [f"-{chain_arg}"],
@@ -409,6 +431,24 @@ class PDBParser:
 
         Uses `pdb_selaltloc` command: `pdb_selaltloc output.pdb > output.pdb`
         """
+        if self._mmcif_altloc_groups:
+            from pdbtools import pdb_selaltloc
+
+            # Chain selection keeps the normalized serials. Use the source
+            # boundaries without adding TER records that would affect PDB2PQR.
+            def group_id(line: str) -> int | None:
+                if line.startswith(("ATOM  ", "HETATM")):
+                    return self._mmcif_altloc_groups[int(line[6:11]) - 1]
+                return None
+
+            with self._output_pdb.open(encoding="utf-8") as source:
+                selected = "".join(
+                    line for _, records in itertools.groupby(source, key=group_id)
+                    for line in pdb_selaltloc.run(records)
+                )
+            self._output_pdb.write_text(selected, encoding="utf-8")
+            return
+
         self._run_pdb_tool(
             "pdb_selaltloc",
             [],
@@ -916,7 +956,7 @@ class PDBParser:
         if not self._input_pdb.exists():
             raise FileNotFoundError(f"Input PDB not found: {self._input_pdb}")
 
-        u = MDAnalysis.Universe(str(self._input_pdb))
+        u = self._read_input_structure()
         ligand_atoms = u.select_atoms(selection_str)
 
         if ligand_atoms.n_atoms == 0:
@@ -1065,7 +1105,7 @@ class PDBParser:
         if not self._input_pdb.exists():
             raise FileNotFoundError(f"Input PDB not found: {self._input_pdb}")
 
-        u = MDAnalysis.Universe(str(self._input_pdb))
+        u = self._read_input_structure()
         het_atoms = u.select_atoms("record_type HETATM")
         excluded = self._WATER_RESNAMES
         
@@ -1335,7 +1375,7 @@ class PDBParser:
             raise FileNotFoundError(f"Output PDB not found: {self._output_pdb}")
         
         # Load both universes
-        u_input = MDAnalysis.Universe(str(self._input_pdb))
+        u_input = self._read_input_structure()
         u_output = MDAnalysis.Universe(str(self._output_pdb))
 
         # Build selection string for metal ions from class constant
@@ -1466,7 +1506,7 @@ class PDBParser:
             raise FileNotFoundError(f"Output PDB not found: {self._output_pdb}")
         
         # Load both universes
-        u_input = MDAnalysis.Universe(str(self._input_pdb))
+        u_input = self._read_input_structure()
         u_output = MDAnalysis.Universe(str(self._output_pdb))
         
         # Select water molecules from input PDB
@@ -1569,7 +1609,7 @@ class PDBParser:
         water_resnames = {"HOH", "H2O", "WAT", "WT", "TIP3", "TIP4", "SPC"}
         
         # Load both universes
-        u_input = MDAnalysis.Universe(str(self._input_pdb))
+        u_input = self._read_input_structure()
         u_output = MDAnalysis.Universe(str(self._output_pdb))
         
         # Find metal ions in the output PDB

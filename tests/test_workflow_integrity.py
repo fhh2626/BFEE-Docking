@@ -135,9 +135,9 @@ class WorkflowIntegrityTests(unittest.TestCase):
     def test_no_previous_mol2_and_chains_added_before_conversion(self):
         old = self.root / 'original_ligand.mol2'
         old.write_text('previous')
-        parser = object.__new__(PDBParser)
-        parser._input_pdb = self.receptor
-        parser._output_pdb = self.root / 'receptor.pdb'
+        source = self.root / 'source.pdb'
+        source.write_text(atom())
+        parser = PDBParser(str(source), str(self.root / 'receptor.pdb'))
         parser._run_pdb_tool = Mock()
         parser.has_chain_identifiers = Mock(return_value=False)
         parser._remove_useless_lines = Mock()
