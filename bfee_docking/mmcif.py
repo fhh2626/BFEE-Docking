@@ -23,6 +23,7 @@ _PDB_CHAIN_IDS = string.ascii_uppercase + string.ascii_lowercase + string.digits
 class MMCIFReceptor(NamedTuple):
     pdb: str
     chain_aliases: dict[str, str]
+    component_aliases: dict[str, str]
     notes: list[str]
     altloc_groups: list[int]  # Indexed by the normalized atom serial minus one.
 
@@ -112,9 +113,59 @@ def _source_chains(sites: dict[str, list[str]], rows: list[int]) -> list[str]:
             for author, label, needs_label in zip(names, label_ids, unknown)]
 
 
+def _extended_ligand_rows(
+    columns: dict[str, list[str]], sites: dict[str, list[str]], rows: list[int]
+) -> set[int]:
+    records, components = sites["group_pdb"], sites["label_comp_id"]
+    candidates = [i for i in rows if records[i] == "HETATM" and len(components[i]) > 3
+                  and re.fullmatch(r"[A-Za-z0-9]+", components[i])]
+    if not candidates:
+        return set()
+
+    absent = ["."] * len(records)
+    entities = sites.get("label_entity_id", absent)
+    subchains = sites.get("label_asym_id", absent)
+    seq_ids = sites.get("label_seq_id", absent)
+    entity_types = {entity: kind.lower() for entity, kind in
+                    zip(columns.get("_entity.id", []), columns.get("_entity.type", []))}
+    atom_entities = {entities[i] for i in rows if records[i] == "ATOM"} - _MISSING - {""}
+    atom_subchains = {subchains[i] for i in rows if records[i] == "ATOM"} - _MISSING - {""}
+    polymer_entities = atom_entities | set(columns.get("_entity_poly.entity_id", []))
+
+    # PyMOL can copy author residue numbers into label_seq_id, without
+    # exporting entity types. Infer a ligand only for an isolated HETATM
+    # entity/subchain with one residue, separate from the ATOM records.
+    groups = {(entities[i], subchains[i]): set() for i in candidates
+              if atom_entities and atom_subchains and entities[i] not in atom_entities
+              and subchains[i] not in atom_subchains
+              and entities[i] not in _MISSING and subchains[i] not in _MISSING
+              and entities[i] and subchains[i]}
+    resids = sites.get("auth_seq_id", seq_ids)
+    icodes = sites.get("pdbx_pdb_ins_code", absent)
+    if groups:
+        for i in rows:
+            group = groups.get((entities[i], subchains[i]))
+            if group is not None:
+                group.add((seq_ids[i], resids[i], icodes[i], components[i]))
+
+    eligible = set()
+    for i in candidates:
+        if entities[i] in polymer_entities or subchains[i] in atom_subchains:
+            continue
+        kind = entity_types.get(entities[i], "?")
+        if kind in ("non-polymer", "branched"):
+            eligible.add(i)
+        elif kind in _MISSING and (
+            seq_ids[i] in _MISSING or len(groups.get((entities[i], subchains[i]), ())) == 1
+        ):
+            eligible.add(i)
+    return eligible
+
+
 def _convert_atom_sites(cif: MMCIF2Dict) -> MMCIFReceptor:
-    sites = {key.lower().removeprefix("_atom_site."): values
-             for key, values in cif.items() if key.lower().startswith("_atom_site.")}
+    columns = {key.lower(): values for key, values in cif.items()}
+    sites = {key.removeprefix("_atom_site."): values
+             for key, values in columns.items() if key.startswith("_atom_site.")}
     records = sites.get("group_pdb")
     if not records:
         raise ValueError("no ATOM/HETATM coordinates found")
@@ -146,6 +197,13 @@ def _convert_atom_sites(cif: MMCIF2Dict) -> MMCIFReceptor:
         resids = column("label_seq_id")
     names = column("label_atom_id")
     residues = column("label_comp_id")
+    extended_ligands = _extended_ligand_rows(columns, sites, rows)
+    # Keep existing names, including differently cased spellings, reserved.
+    used_names = {residues[i].upper() for i in rows if len(residues[i]) <= 3}
+    candidates = (f"{letter}{number:02d}" for letter in reversed(string.ascii_uppercase)
+                  for number in range(100))
+    available_names = (name for name in candidates if name not in used_names)
+    component_aliases = {}
     elements = column("type_symbol")
     altlocs = column("label_alt_id", ".")
     icodes = column("pdbx_pdb_ins_code", "?")
@@ -164,7 +222,18 @@ def _convert_atom_sites(cif: MMCIF2Dict) -> MMCIFReceptor:
         if record not in ("ATOM", "HETATM"):
             raise ValueError(f"unexpected coordinate record {record!r}")
         atom = _pdb_name(names[i], 4)
-        residue = _pdb_name(residues[i], 3)
+        component = residues[i]
+        if i in extended_ligands:
+            # Extended CCD IDs are valid for ligands but cannot be written
+            # verbatim to PDB. Do not alias polymer residues needing a topology.
+            if component not in component_aliases:
+                alias = next(available_names, None)
+                if alias is None:
+                    raise ValueError("no free PDB names for extended chemical component IDs")
+                component_aliases[component] = alias
+            residue = component_aliases[component]
+        else:
+            residue = _pdb_name(component, 3)
         element = _pdb_name(elements[i], 2).upper()
         if len(atom) < 4 and atom[0].isalpha() and len(element) == 1:
             atom = " " + atom
@@ -203,7 +272,10 @@ def _convert_atom_sites(cif: MMCIF2Dict) -> MMCIFReceptor:
     if remapped:
         ids = ", ".join(f"{old} → {new}" for old, new in remapped.items())
         notes.append(f"mmCIF chain IDs in the PDB and docking outputs: {ids}")
-    return MMCIFReceptor("".join(lines) + "END\n", remapped, notes, altloc_groups)
+    if component_aliases:
+        ids = ", ".join(f"{old} → {new}" for old, new in component_aliases.items())
+        notes.append(f"mmCIF chemical component IDs in the PDB working copy: {ids}")
+    return MMCIFReceptor("".join(lines) + "END\n", remapped, component_aliases, notes, altloc_groups)
 
 
 def mmcif_to_pdb(source: pathlib.Path) -> MMCIFReceptor:

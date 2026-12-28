@@ -68,6 +68,8 @@ pip install bfee-docking
 
 The receptor preparation workflow converts mmCIF coordinates to PDB internally and leaves local source files unchanged. For structures with multiple models, it uses the first model. Enter the source chain IDs in **Chains**, or leave it empty to use all chains. For mmCIF, the source IDs are the author IDs when available, otherwise the label IDs for unknown chains. The completion message lists any chain IDs mapped to single characters. Use those mapped IDs in the docking and flexible residue controls. Structures that cannot fit the downstream PDB format, such as models with more than 62 named chains or 99,999 atoms, must be reduced to a smaller receptor before import.
 
+Extended chemical component IDs for non-polymer ligands (e.g., `A1IPJ`) are mapped to unique three-character names in the PDB working copy. The ligand selector keeps the original IDs, and the completion message lists the aliases.
+
 ### Local PyDock Torch backend
 
 At startup, the GUI selects **BFEE-Docking-Backend** if it detects both `pydock` and `torch` in its Python environment. Otherwise it selects **smina** with Vina scoring, exhaustiveness 32 and the backend-only controls disabled. You can still select **BFEE-Docking-Backend** manually for server jobs. To use it locally, install the backend checkout into the same Python environment as the GUI and restart the GUI. If both projects are in sibling directories, run this from the BFEE-Docking directory:

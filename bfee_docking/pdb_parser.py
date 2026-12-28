@@ -83,6 +83,7 @@ class PDBParser:
         self._detected_pockets: list | None = None
         self._pdbqt_generic_metal_warnings: list[str] = []
         self._mmcif_chain_ids: dict[str, str] = {}
+        self._mmcif_component_ids: dict[str, str] = {}
         self._input_notes: list[str] = []
         self._mmcif_altloc_groups: list[int] = []
         
@@ -109,6 +110,7 @@ class PDBParser:
     def _load_mmcif(self, source: pathlib.Path) -> str:
         receptor = mmcif_to_pdb(source)
         self._mmcif_chain_ids = receptor.chain_aliases
+        self._mmcif_component_ids = {alias: component for component, alias in receptor.component_aliases.items()}
         self._input_notes = receptor.notes
         self._mmcif_altloc_groups = receptor.altloc_groups
         return receptor.pdb
@@ -1131,17 +1133,18 @@ class PDBParser:
         self._hetatm_labels = []
         self._hetatm_selections = []
         for resname, chain, resid, icode in sorted(groups):
+            display_name = self._mmcif_component_ids.get(resname, resname)
             if chain:
                 # Has chain ID
-                label = f"({resname}:{chain})"
+                label = f"({display_name}:{chain})"
                 selection = f"record_type HETATM and chainID {chain} and resname {resname}"
             elif resid is not None:
                 # Match only blank chains, even if a named chain reuses this residue number.
-                label = f"({resname}:@{resid}{icode})"
+                label = f"({display_name}:@{resid}{icode})"
                 selection = f"record_type HETATM and not chainID ?* and resname {resname} and resid {resid}{icode}"
             else:
                 # No chain, no resid (edge case)
-                label = f"({resname}:)"
+                label = f"({display_name}:)"
                 selection = f"resname {resname}"
             
             self._hetatm_labels.append(label)
