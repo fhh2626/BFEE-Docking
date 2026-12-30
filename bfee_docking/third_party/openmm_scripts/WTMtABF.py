@@ -96,7 +96,7 @@ class TABFIntegrator(CustomIntegrator):
 
         else:
             self.addGlobalVariable("alpha", self.alpha_min)
-            self.addGlobalVariable("valpha", ((MOLAR_GAS_CONSTANT_R*temperature_alpha/malpha).sqrt())*np.random.normal(size=1)/angstrom)
+            self.addGlobalVariable("valpha", ((MOLAR_GAS_CONSTANT_R*temperature_alpha/malpha).sqrt())*np.random.normal()/angstrom)
             
         self.addUpdateContextState()
         

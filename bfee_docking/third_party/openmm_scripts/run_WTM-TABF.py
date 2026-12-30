@@ -135,7 +135,7 @@ integrator = TABFIntegrator(
     2*femtoseconds, 
     1.5e4*atomic_mass_unit, 
     300*kelvin, 
-    15/picosecond, 
+    1000/picosecond, 
     0.1*kilojoule_per_mole, 
     1, 2, 
     3000*kelvin, 
