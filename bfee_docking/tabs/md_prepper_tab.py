@@ -57,7 +57,7 @@ class MDPrepperTab(QWidget):
         vmd_path_layout.addWidget(QLabel("VMD Path:"))
         
         self._vmd_path_input = QLineEdit()
-        self._vmd_path_input.setPlaceholderText("Select VMD executable...")
+        self._vmd_path_input.setPlaceholderText("Select VMD executable (vmd.exe or vmd.bat)...")
         if self.main_window._vmd_path:
             self._vmd_path_input.setText(self.main_window._vmd_path)
             
@@ -230,7 +230,7 @@ class MDPrepperTab(QWidget):
             self,
             "Select VMD Executable",
             self.main_window._last_dir,
-            "Executables (*.exe);;All Files (*.*)"
+            "VMD Launchers (*.exe *.bat);;All Files (*)"
         )
         
         if file_path:
