@@ -2219,6 +2219,7 @@ class MDPrepper:
         input_psf_path: str,
         input_pdb_path: str,
         output_prefix: str,
+        work_dir: str,
         padding: float = 15.0,
         use_cubic_box: bool = True
     ):
@@ -2230,6 +2231,7 @@ class MDPrepper:
             input_psf_path: Path to input PSF file
             input_pdb_path: Path to input PDB file
             output_prefix: Prefix for output files (without extension)
+            work_dir: Directory for the working files of the solvate plugin
             padding: Padding distance in Angstroms to add around the molecule
             use_cubic_box: If True, adjust box to be cubic (equal sides)
         """
@@ -2243,6 +2245,11 @@ class MDPrepper:
         # Load required packages
         lines.append("# Load required packages")
         lines.append("package require solvate")
+        lines.append("")
+        
+        # A batch launcher cannot start in a network (UNC) directory.
+        lines.append("# Keep the working files of the plugin in a private directory")
+        lines.append(f"cd {_tcl_path(work_dir)}")
         lines.append("")
         
         # Convert paths to POSIX format for TCL
@@ -2403,24 +2410,24 @@ class MDPrepper:
         print(f"  Input PDB: {input_pdb}")
         print(f"  Padding: {padding} Angstroms")
         
-        # Generate TCL script
         tcl_script_path = temp_dir / "solvate_system.tcl"
-        self._generate_solvate_tcl(
-            tcl_script_path=str(tcl_script_path),
-            input_psf_path=str(input_psf),
-            input_pdb_path=str(input_pdb),
-            output_prefix=output_prefix,
-            padding=padding,
-            use_cubic_box=use_cubic_box
-        )
-        
-        # Execute VMD with solvate TCL script
-        print(f"Executing VMD solvate...")
-        print(f"  VMD Executable: {self._vmd_executable}")
-        print(f"  TCL Script: {tcl_script_path}")
-        
         # The solvate plugin creates working files with fixed names.
         with tempfile.TemporaryDirectory(dir=temp_dir) as work:
+            # Generate TCL script
+            self._generate_solvate_tcl(
+                tcl_script_path=str(tcl_script_path),
+                input_psf_path=str(input_psf),
+                input_pdb_path=str(input_pdb),
+                output_prefix=output_prefix,
+                work_dir=work,
+                padding=padding,
+                use_cubic_box=use_cubic_box
+            )
+            
+            # Execute VMD with solvate TCL script
+            print(f"Executing VMD solvate...")
+            print(f"  VMD Executable: {self._vmd_executable}")
+            print(f"  TCL Script: {tcl_script_path}")
             stdout = self._run_vmd_outputs(tcl_script_path, pathlib.Path(work), output_psf_path, output_pdb_path)
         print("VMD solvate execution successful!")
         if stdout:

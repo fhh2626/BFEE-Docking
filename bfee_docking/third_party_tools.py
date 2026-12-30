@@ -651,7 +651,8 @@ def run_vmd(
     Execute a TCL script using VMD.
 
     Args:
-        vmd_executable: Path to the VMD executable.
+        vmd_executable: Path to the VMD executable, or to its Windows batch
+            launcher (bin\\vmd.bat, VMD 2.1 and later).
         tcl_script: Path to the TCL script to execute.
         cwd: Working directory for execution.
         dispdev: VMD display device mode (default: "text").
@@ -663,14 +664,34 @@ def run_vmd(
         subprocess.CalledProcessError: If VMD execution fails.
     """
     cmd = [str(vmd_executable), "-dispdev", dispdev, "-e", str(tcl_script)]
-    
+    options = {}
+    if os.name == "nt" and vmd_executable.suffix.lower() in (".bat", ".cmd"):
+        # cmd.exe interprets characters such as & and % in its command line. Pass
+        # the paths in quoted environment variables, which it expands only once.
+        cmd = (
+            f'"{os.environ.get("COMSPEC", "cmd.exe")}" /d /v:off /s /c '
+            f'""%BFEE_VMD_LAUNCHER%" -dispdev {dispdev} -e "%BFEE_VMD_SCRIPT%""'
+        )
+        options = {
+            "env": {
+                **os.environ,
+                "BFEE_VMD_LAUNCHER": str(vmd_executable),
+                "BFEE_VMD_SCRIPT": str(tcl_script),
+            },
+            # The launcher pauses for a key if it cannot find VMD.
+            "stdin": subprocess.DEVNULL,
+            "creationflags": subprocess.CREATE_NO_WINDOW,
+        }
+
     try:
         result = subprocess.run(
             cmd,
             check=True,
             capture_output=True,
             text=True,
-            cwd=str(cwd)
+            errors="replace",
+            cwd=str(cwd),
+            **options,
         )
         return result.stdout
     except subprocess.CalledProcessError as e:

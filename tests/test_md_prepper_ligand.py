@@ -1,5 +1,9 @@
+import contextlib
+import io
+import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -195,6 +199,31 @@ class LigandPrepTests(unittest.TestCase):
                 self.prepper._run_vmd_outputs(*args)
         self.assertEqual(path.read_text(encoding="ascii"), "previous run")
 
+    @unittest.skipUnless(os.name == "nt", "batch launchers are Windows only")
+    def test_vmd_batch_launcher_preserves_paths(self):
+        # No space in the parent folder: only then is a path left unquoted by default.
+        temp = TemporaryDirectory(prefix="bfee_vmd_")
+        self.addCleanup(temp.cleanup)
+        for name in ("plain", "a b", "R&D", "x (1)", "100%OS%", "caret^x", "bang!x"):
+            with self.subTest(name=name):
+                folder = Path(temp.name) / name
+                folder.mkdir()
+                script = folder / "test.tcl"
+                script.write_text("exit", encoding="ascii")
+                launcher = folder / "vmd.bat"
+                # Forward the arguments with %*, as the VMD 2.1 launcher does.
+                launcher.write_text(
+                    f'@echo off\n"{sys.executable}" -c "import json, sys; '
+                    'print(json.dumps([sys.argv[1:], sys.stdin.read()]))" %*\n',
+                    encoding="ascii",
+                )
+                stdout = third_party_tools.run_vmd(launcher, script, folder)
+                self.assertEqual(json.loads(stdout), [["-dispdev", "text", "-e", str(script)], ""])
+        launcher.write_text("@exit /b 3\n", encoding="ascii")
+        with self.assertRaises(subprocess.CalledProcessError) as error, contextlib.redirect_stdout(io.StringIO()):
+            third_party_tools.run_vmd(launcher, script, folder)
+        self.assertEqual(error.exception.returncode, 3)
+
     @unittest.skipUnless(os.environ.get("BFEE_TEST_VMD"), "set BFEE_TEST_VMD for full PSF assembly")
     def test_full_system_retains_ligand_lone_pairs(self):
         protein = self.output / "protein [test].pdb"
@@ -209,10 +238,28 @@ class LigandPrepTests(unittest.TestCase):
         stream = Path(self.prepper.process_ligand())
         pose = stream.with_name("ligand_autocgenff.pdb")
         self.assertEqual(sum(line.startswith("HETATM") for line in pose.read_text().splitlines()), 12)
-        psf, _ = self.prepper.generate_system_psf(
-            str(protein), str(stream.with_suffix(".pdb")), str(stream), 12.0, "NaCl", 0.1,
-            str(self.output / "temp [system]"), str(self.output / "md [system]"),
-        )
+        work_dirs = []
+        run_vmd = third_party_tools.run_vmd
+
+        def run_elsewhere(executable, script, cwd):
+            # Batch launchers do not start in cwd if it is a network path.
+            if script.name == "solvate_system.tcl":
+                probe = 'puts "SOLVATE_CWD [pwd]"\nexit'
+                text = script.read_text(encoding="utf-8")
+                script.write_text(text.removesuffix("exit") + probe, encoding="utf-8")
+                stdout = run_vmd(executable, script, self.output)
+                actual = next(line for line in stdout.splitlines() if line.startswith("SOLVATE_CWD "))
+                work_dirs.append((Path(actual.split(" ", 1)[1]).resolve(), Path(cwd).resolve()))
+                return stdout
+            return run_vmd(executable, script, cwd)
+
+        with patch.object(third_party_tools, "run_vmd", side_effect=run_elsewhere):
+            psf, _ = self.prepper.generate_system_psf(
+                str(protein), str(stream.with_suffix(".pdb")), str(stream), 12.0, "NaCl", 0.1,
+                str(self.output / "temp [system]"), str(self.output / "md [system]"),
+            )
+        self.assertEqual(len(work_dirs), 1)
+        self.assertEqual(*work_dirs[0])
         lone_pairs = next(line for line in Path(psf).read_text().splitlines() if "!NUMLP" in line)
         self.assertEqual(lone_pairs.split()[0], "1")
         if python := os.environ.get("BFEE_TEST_OPENMM_PYTHON"):
